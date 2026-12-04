@@ -675,7 +675,7 @@ export class CoreSim {
         id: 'm3-zero-curtailment',
         level: 3,
         title: "Aprofitament de Ponent i Lleida",
-        description: "Connecta l'Horta Solar de Ponent i Lleida i arriba a 2.500 MWh entregats mantenint les pèrdues sota control.",
+        description: "Connecta l'Horta Solar de Ponent i Lleida Ciutat a la xarxa i arriba a 2.500 MWh entregats.",
         completed: false,
         progressText: "0 / 2.500 MWh",
         rewardEuros: 85,
@@ -796,7 +796,7 @@ export class CoreSim {
         id: 'm5-zero-net-emissions',
         level: 5,
         title: "Neutralitat Climàtica PROENCAT 2030",
-        description: "Arriba a 5.000 MWh totals entregats mantenint el total de CO₂ per sota de 25 tones en la simulació global.",
+        description: "Arriba a 5.000 MWh totals entregats amb 0 MW de gas fòssil i mantenint el CO₂ per sota del nivell d'alerta.",
         completed: false,
         progressText: "0 / 5000 MWh",
         rewardEuros: 160,
@@ -855,7 +855,7 @@ export class CoreSim {
       } else if (m.id === 'm2-ebre-hub') {
         const hasSouthLink = this.lines.some(
           l => (l.nodeIds.includes('sub-vandellos-hub') || l.nodeIds.includes('sub-ebre-tortosa')) &&
-               (l.nodeIds.includes('cons-petroquimic') || l.nodeIds.includes('cons-tortosa') || l.nodeIds.includes('cons-tarragona-ciutat'))
+               (l.nodeIds.includes('cons-petroquimic') || l.nodeIds.includes('cons-tortosa') || l.nodeIds.includes('cons-tarragona-ciutat') || l.nodeIds.includes('cons-reus') || l.nodeIds.includes('cons-amposta-delta'))
         );
         const hasGen = this.lines.some(l => l.nodeIds.includes('gen-nuclear-asco') || l.nodeIds.includes('gen-nuclear-vandellos') || l.nodeIds.includes('gen-wind-terra-alta'));
         m.progressText = hasSouthLink && hasGen ? "Completat! ✅" : "Falta connectar centrals i ciutats";
@@ -875,7 +875,9 @@ export class CoreSim {
         const bd = this.telemetry.generationBreakdown;
         const total = this.telemetry.totalGenerationMW;
         const cleanRatio = total > 0 && bd ? Math.round(((total - bd.gasMW) / total) * 100) : 0;
-        m.progressText = `${cleanRatio}% neta (obj. 75%)`;
+        m.progressText = total < 1500
+          ? `${cleanRatio}% neta (${total} / 1500 MW mín.)`
+          : `${cleanRatio}% neta (obj. 75%)`;
         if (this.currentLevel >= 2 && total >= 1500 && cleanRatio >= 75) {
           this.completeMission(m);
         }
@@ -903,9 +905,20 @@ export class CoreSim {
           this.completeMission(m);
         }
       } else if (m.id === 'm3-zero-curtailment') {
+        const ponentConn = this.isNodeConnected('gen-solar-ponent');
+        const lleidaConn = this.isNodeConnected('cons-lleida');
         const mwh = this.telemetry.scoreMWhDelivered;
-        m.progressText = `${mwh} / 2500 MWh`;
-        if (this.currentLevel >= 3 && mwh >= 2500 && this.telemetry.curtailedEnergyMWh <= 450) {
+        if (!ponentConn || !lleidaConn) {
+          const missing = !ponentConn && !lleidaConn
+            ? 'Solar Ponent i Lleida'
+            : !ponentConn
+              ? 'Solar Ponent'
+              : 'Lleida';
+          m.progressText = `Connecta ${missing} (${mwh}/2500 MWh)`;
+        } else {
+          m.progressText = `${mwh} / 2500 MWh`;
+        }
+        if (this.currentLevel >= 3 && ponentConn && lleidaConn && mwh >= 2500) {
           this.completeMission(m);
         }
       } else if (m.id === 'm3-substation-ring') {
@@ -945,8 +958,13 @@ export class CoreSim {
       } else if (m.id === 'm4-100-renewables') {
         const bd = this.telemetry.generationBreakdown;
         const gasZero = bd && bd.gasMW === 0;
-        const demHigh = this.telemetry.totalDemandMW >= 2000;
-        m.progressText = gasZero && demHigh ? "100% lliure de gas assolit! ✅" : `Gas: ${bd?.gasMW || 0} MW (ha de ser 0)`;
+        const powerActive = Math.max(this.telemetry.totalGenerationMW, this.telemetry.totalDemandMW);
+        const demHigh = powerActive >= 1800;
+        m.progressText = gasZero && demHigh
+          ? "100% lliure de gas assolit! ✅"
+          : !gasZero
+            ? `Gas: ${bd?.gasMW || 0} MW (ha de ser 0)`
+            : `Gas 0 MW (${powerActive} / 1800 MW mín.)`;
         if (this.currentLevel >= 4 && gasZero && demHigh) {
           this.completeMission(m);
         }
@@ -994,9 +1012,17 @@ export class CoreSim {
         }
       } else if (m.id === 'm5-zero-net-emissions') {
         const mwh = this.telemetry.scoreMWhDelivered;
-        const co2Kg = Math.round(this.telemetry.co2EmissionsAccumulated);
-        m.progressText = `${mwh} / 5000 MWh (CO₂: ${Math.round(co2Kg / 1000)} t)`;
-        if (this.currentLevel >= 5 && mwh >= 5000 && co2Kg <= 25000) {
+        const bd = this.telemetry.generationBreakdown;
+        const gasZero = !bd || bd.gasMW === 0;
+        const co2Safe = this.telemetry.co2AlertLevel === 'OPTIMAL' || this.telemetry.co2AlertLevel === 'PREVENTIVE';
+        if (!gasZero) {
+          m.progressText = `Atura el gas fòssil (${bd?.gasMW} MW) • ${mwh}/5000 MWh`;
+        } else if (!co2Safe) {
+          m.progressText = `Reduint CO₂ acumulat... (${mwh}/5000 MWh)`;
+        } else {
+          m.progressText = `${mwh} / 5000 MWh`;
+        }
+        if (this.currentLevel >= 5 && mwh >= 5000 && gasZero && co2Safe) {
           this.completeMission(m);
         }
       }
