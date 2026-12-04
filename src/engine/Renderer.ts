@@ -129,7 +129,7 @@ export class Renderer {
     this.drawPowerLines(sim.lines, sim.nodes, interaction, dayFactor, sim.packets);
 
     // 5. Draw Interactive Drag Ghost Line
-    this.drawInteractionGhost(sim.nodes, interaction);
+    this.drawInteractionGhost(sim.nodes, sim.lines, interaction);
 
     // 6. Draw Energy Packets moving smoothly
     this.drawPackets(sim.packets, sim.nodes, sim.lines);
@@ -524,7 +524,7 @@ export class Renderer {
     }
   }
 
-  private drawInteractionGhost(nodes: GridNode[], interaction: InteractionState) {
+  private drawInteractionGhost(nodes: GridNode[], lines: PowerLine[], interaction: InteractionState) {
     if (!interaction.isDragging || !interaction.dragStartNodeId || !interaction.dragCurrentWorldPos) {
       return;
     }
@@ -532,10 +532,46 @@ export class Renderer {
     const startNode = nodes.find(n => n.id === interaction.dragStartNodeId);
     if (!startNode) return;
 
+    const hoverNode = interaction.hoverNodeId ? nodes.find(n => n.id === interaction.hoverNodeId) : null;
+
     // Use strictly the manually selected voltage
     const isMAT = interaction.selectedVoltage === 'MAT';
     const ctx = this.ctx;
-    const ghostColor = isMAT ? '#EA580C' : '#0284C7';
+
+    // Check connection validity in real time
+    let isInvalid = false;
+    let errorShort = '';
+    if (isMAT && startNode.type === 'CONSUMER') {
+      isInvalid = true;
+      errorShort = '❌ MAT prohibida a Ciutat (Usa 25 kV)';
+    } else if (!isMAT && startNode.type === 'GENERATOR') {
+      isInvalid = true;
+      errorShort = '❌ 25 kV prohibida a Central (Usa MAT)';
+    } else if (hoverNode && hoverNode.id !== startNode.id) {
+      const alreadyExists = lines.some(l => l.nodeIds.includes(startNode.id) && l.nodeIds.includes(hoverNode.id));
+      if (alreadyExists) {
+        isInvalid = true;
+        errorShort = '⚠️ Línia ja existent';
+      } else if (startNode.type === 'GENERATOR' && hoverNode.type === 'GENERATOR') {
+        isInvalid = true;
+        errorShort = '❌ Central ↔ Central prohibit';
+      } else if (
+        (startNode.type === 'GENERATOR' && hoverNode.type === 'CONSUMER') ||
+        (startNode.type === 'CONSUMER' && hoverNode.type === 'GENERATOR')
+      ) {
+        isInvalid = true;
+        errorShort = '❌ Cal passar per Subestació';
+      } else if (isMAT && hoverNode.type === 'CONSUMER') {
+        isInvalid = true;
+        errorShort = '❌ MAT prohibida a Ciutat (Usa 25 kV)';
+      } else if (!isMAT && hoverNode.type === 'GENERATOR') {
+        isInvalid = true;
+        errorShort = '❌ 25 kV prohibida a Central (Usa MAT)';
+      }
+    }
+
+    const isValidTarget = Boolean(hoverNode && hoverNode.id !== startNode.id && !isInvalid);
+    const ghostColor = isInvalid ? '#EF4444' : isValidTarget ? '#10B981' : isMAT ? '#EA580C' : '#0284C7';
     const lineWidth = isMAT ? CONFIG.LINE_WIDTH_MAT : CONFIG.LINE_WIDTH_DIST;
 
     const dx = interaction.dragCurrentWorldPos.x - startNode.pos.x;
@@ -560,14 +596,18 @@ export class Renderer {
     if (pixelDist > 15) {
       const midX = (startNode.pos.x + interaction.dragCurrentWorldPos.x) / 2;
       const midY = (startNode.pos.y + interaction.dragCurrentWorldPos.y) / 2 - 12;
-      const badgeText = `${lengthKm} km • ${layingCost} k€`;
+      const badgeText = isInvalid
+        ? errorShort
+        : isValidTarget
+          ? `✅ ${lengthKm} km • ${layingCost} k€`
+          : `${lengthKm} km • ${layingCost} k€`;
       ctx.font = 'bold 9.5px monospace';
-      const tw = ctx.measureText(badgeText).width + 12;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+      const tw = ctx.measureText(badgeText).width + 14;
+      ctx.fillStyle = isInvalid ? 'rgba(127, 29, 29, 0.94)' : 'rgba(15, 23, 42, 0.9)';
       ctx.strokeStyle = ghostColor;
-      ctx.lineWidth = 1.4;
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.roundRect(midX - tw / 2, midY - 8, tw, 16, 5);
+      ctx.roundRect(midX - tw / 2, midY - 8.5, tw, 17, 5);
       ctx.fill();
       ctx.stroke();
 
@@ -694,8 +734,18 @@ export class Renderer {
         ctx.stroke();
       }
 
-      // 2. Hover ring
-      if (isHovered) {
+      // 2. Hover & Selection rings
+      const isSelected = interaction.selectedNodeId === node.id;
+      if (isSelected) {
+        const selPulse = 0.65 + 0.35 * Math.sin(this.animTime * 5);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(x, y, r + 7.5, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(99, 102, 241, ${selPulse})`;
+        ctx.lineWidth = 3.2;
+        ctx.stroke();
+        ctx.restore();
+      } else if (isHovered) {
         ctx.beginPath();
         ctx.arc(x, y, r + 6, 0, Math.PI * 2);
         ctx.strokeStyle = dayFactor > 0.4 ? 'rgba(31, 41, 55, 0.5)' : 'rgba(255, 255, 255, 0.6)';
@@ -735,9 +785,16 @@ export class Renderer {
         this.drawBatteryBadge(node, x + r + 4, y - r);
       }
       this.drawNodeUpgradeBadges(node, x, y, r);
+    }
 
-      // 6. On-Map Node Name & Active Power Label
-      this.drawNodeMapLabel(node, x, y, r, isConnected, isHovered, dayFactor);
+    // 6. On-Map Node Name & Active Power Label ONLY when hovering over a node (drawn on top so it never gets occluded)
+    if (interaction.hoverNodeId) {
+      const hoveredNode = nodes.find(n => n.id === interaction.hoverNodeId);
+      if (hoveredNode) {
+        const r = hoveredNode.type === 'GENERATOR' ? CONFIG.NODE_RADIUS_LARGE : CONFIG.NODE_RADIUS_MEDIUM;
+        const isConnected = lines.some(l => !l.isTripped && l.nodeIds.includes(hoveredNode.id));
+        this.drawNodeMapLabel(hoveredNode, hoveredNode.pos.x, hoveredNode.pos.y, r, isConnected, true, dayFactor);
+      }
     }
   }
 
@@ -750,7 +807,7 @@ export class Renderer {
     isHovered: boolean,
     dayFactor: number
   ) {
-    if (this.camera.zoom < 0.75 && !isHovered) return;
+    if (!isHovered) return;
 
     const ctx = this.ctx;
     ctx.save();
@@ -1290,7 +1347,8 @@ export class Renderer {
   // 5. Realistic Combined Cycle Gas Plant (Besòs, Port de Tarragona)
   private drawGasNode(ctx: CanvasRenderingContext2D, node: GridNode, x: number, y: number, r: number) {
     ctx.save();
-    const throttlePct = Math.round((node.gasThrottle !== undefined ? node.gasThrottle : (node.isGasActive ? 0.65 : 0)) * 100);
+    const throttleVal = node.throttle !== undefined ? node.throttle : (node.gasThrottle !== undefined ? node.gasThrottle : (node.isGasActive ? 0.65 : 0));
+    const throttlePct = Math.round(throttleVal * 100);
     const isGasOn = throttlePct > 0;
 
     // Industrial rounded chassis in dark slate

@@ -37,19 +37,20 @@ export const MixDonutChart: React.FC<MixDonutChartProps> = ({
           </div>
         </div>
         <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-sans">
-          Engega les centrals a la consola inferior per veure el repartiment energètic.
+          Connecta i regula les centrals fent-hi clic al mapa per veure el repartiment energètic.
         </p>
       </div>
     );
   }
 
-  const { nuclearMW, gasMW, hydroMW, solarMW, windMW, biomassMW = 0 } = breakdown;
+  const { nuclearMW, gasMW, hydroMW, solarMW, windMW, biomassMW = 0, greenH2MW = 0 } = breakdown;
   const sources = [
     { name: 'Nuclear', icon: '⚛️', mw: nuclearMW, color: '#8B5CF6', clean: true },
     { name: 'Solar', icon: '☀️', mw: solarMW, color: '#EAB308', clean: true },
     { name: 'Eòlica', icon: '💨', mw: windMW, color: '#0284C7', clean: true },
     { name: 'Hidroelèctrica', icon: '💧', mw: hydroMW, color: '#06B6D4', clean: true },
     { name: 'Biomassa', icon: '🪵', mw: biomassMW, color: '#16A34A', clean: true },
+    { name: 'H₂ Verd (0 CO₂)', icon: '💚', mw: greenH2MW, color: '#10B981', clean: true },
     { name: 'Gas C.C. (CO₂)', icon: '🔥', mw: gasMW, color: '#F97316', clean: false },
   ];
 

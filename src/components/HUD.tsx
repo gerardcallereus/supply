@@ -168,8 +168,18 @@ export const HUD: React.FC<HUDProps> = ({
               className={`px-2 py-0.5 rounded-lg text-xs font-bold transition-colors ${
                 !isPaused && speed === 2 ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
               }`}
+              title="Velocitat ràpida (2x)"
             >
               2x
+            </button>
+            <button
+              onClick={() => onSetSpeed(4)}
+              className={`px-2 py-0.5 rounded-lg text-xs font-bold transition-colors ${
+                !isPaused && speed === 4 ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+              title="Velocitat turbo (4x)"
+            >
+              4x
             </button>
           </div>
 

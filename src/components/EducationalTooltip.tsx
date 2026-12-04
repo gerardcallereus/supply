@@ -35,6 +35,7 @@ import {
 interface EducationalTooltipProps {
   hoverNode: GridNode | null;
   selectedNode?: GridNode | null;
+  onSelectNode?: (nodeId: string) => void;
   onDeselectNode?: () => void;
   hoverLine: PowerLine | null;
   lines?: PowerLine[];
@@ -61,6 +62,7 @@ interface EducationalTooltipProps {
 export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
   hoverNode,
   selectedNode,
+  onSelectNode,
   onDeselectNode,
   hoverLine,
   lines = [],
@@ -164,7 +166,42 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
     // Cable stock & rules validation
     let validation = { ok: true, msg: 'Arrossega fins a la destinació i deixa anar per establir connexió.', isPending: true };
     const cableAvail = isMAT ? matAvailable : distAvailable;
-    if (distKm > cableAvail) {
+
+    if (isMAT && startNode.type === 'CONSUMER') {
+      validation = {
+        ok: false,
+        msg: "Error de tensió a l'origen: Les ciutats i hospitals només admeten Distribució (25 kV). Selecciona 'Distribució 25 kV' a la barra inferior!",
+        isPending: false,
+      };
+    } else if (!isMAT && startNode.type === 'GENERATOR') {
+      validation = {
+        ok: false,
+        msg: "Error de tensió a l'origen: Les centrals elèctriques s'han d'evacuar amb Molt Alta Tensió (MAT 400 kV). Selecciona 'Línia MAT 400 kV'!",
+        isPending: false,
+      };
+    } else if (hoverNode && hoverNode.id !== startNode.id) {
+      const alreadyExists = lines.some(l => l.nodeIds.includes(startNode.id) && l.nodeIds.includes(hoverNode.id));
+      if (alreadyExists) {
+        validation = { ok: false, msg: `Ja existeix una línia construïda entre ${startNode.name} i ${hoverNode.name}.`, isPending: false };
+      } else if (startNode.type === 'GENERATOR' && hoverNode.type === 'GENERATOR') {
+        validation = { ok: false, msg: "Connexió prohibida: Dues centrals generadores no es poden connectar entre elles. Connecta-les a una Subestació!", isPending: false };
+      } else if (
+        (startNode.type === 'GENERATOR' && hoverNode.type === 'CONSUMER') ||
+        (startNode.type === 'CONSUMER' && hoverNode.type === 'GENERATOR')
+      ) {
+        validation = { ok: false, msg: "Connexió prohibida: Cap central no pot anar directament a un consumidor sense passar per una Subestació Transformadora!", isPending: false };
+      } else if (isMAT && hoverNode.type === 'CONSUMER') {
+        validation = { ok: false, msg: `Error de tensió: No pots connectar MAT (400 kV) a ${hoverNode.name}. Usa Distribució (25 kV)!`, isPending: false };
+      } else if (!isMAT && hoverNode.type === 'GENERATOR') {
+        validation = { ok: false, msg: `Error de tensió: No pots connectar Distribució (25 kV) a ${hoverNode.name}. Usa MAT (400 kV)!`, isPending: false };
+      } else if (distKm > cableAvail) {
+        validation = { ok: false, msg: `Reserva de cable insuficient (Necessites ${distKm} km, et queden ${cableAvail} km).`, isPending: false };
+      } else if (layingCost > budgetEuros) {
+        validation = { ok: false, msg: `Pressupost insuficient per a l'obra civil (Cost: ${layingCost} k€, Disposes de: ${Math.round(budgetEuros)} k€).`, isPending: false };
+      } else {
+        validation = { ok: true, msg: `Connexió vàlida amb ${hoverNode.name}! Deixa anar per construir (${distKm} km • ${layingCost} k€).`, isPending: false };
+      }
+    } else if (distKm > cableAvail) {
       validation = { ok: false, msg: `Reserva de cable insuficient (Necessites ${distKm} km, et queden ${cableAvail} km).`, isPending: false };
     } else if (layingCost > budgetEuros) {
       validation = { ok: false, msg: `Pressupost insuficient per a l'obra civil (Cost: ${layingCost} k€, Disposes de: ${Math.round(budgetEuros)} k€).`, isPending: false };
@@ -391,7 +428,7 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
               <div>
                 <span className="text-[9px] uppercase tracking-wider text-slate-400 block">Rendiment Turbina</span>
                 <span className={`font-bold ${activeNode.isGasActive ? 'text-orange-600 dark:text-orange-400' : 'text-slate-400'}`}>
-                  {Math.round((activeNode.gasThrottle !== undefined ? activeNode.gasThrottle : (activeNode.isGasActive ? 0.65 : 0)) * 100)}%
+                  {currentThrottlePct}%
                 </span>
               </div>
             )}
@@ -1226,6 +1263,12 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
   // =========================================================================
   if (hoverLine) {
     const isMAT = hoverLine.voltage === 'MAT';
+    const n1 = nodes.find(n => n.id === hoverLine.nodeIds[0]);
+    const n2 = nodes.find(n => n.id === hoverLine.nodeIds[1]);
+    const layingCost = Math.round(hoverLine.lengthKm * (isMAT ? 0.35 : 0.20) * 10) / 10;
+    const refund = Math.round(layingCost * 0.70 * 10) / 10;
+    const reinforceCost = Math.max(20, Math.round(hoverLine.lengthKm * (isMAT ? 0.25 : 0.15)));
+
     return (
       <aside className="fixed top-20 left-4 bottom-24 w-84 sm:w-96 max-w-[calc(100vw-2rem)] z-30 flex flex-col gap-3 pointer-events-auto overflow-y-auto pr-1 animate-fade-in font-sans">
         <div className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md rounded-2xl shadow-xl border border-slate-200/90 dark:border-slate-800 p-4 text-xs w-full">
@@ -1250,11 +1293,17 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
             </span>
           </div>
 
+          {n1 && n2 && (
+            <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+              {n1.name} ↔ {n2.name}
+            </div>
+          )}
+
           <p className="text-slate-600 dark:text-slate-300 text-xs leading-relaxed mb-2.5">
             {isMAT ? t.highVoltageExplain : t.distVoltageExplain}
           </p>
 
-          <div className="grid grid-cols-2 gap-2 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl font-mono text-[11px] mb-2 border border-slate-200 dark:border-slate-700">
+          <div className="grid grid-cols-2 gap-2 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl font-mono text-[11px] mb-2.5 border border-slate-200 dark:border-slate-700">
             <div>
               <span className="text-[9px] uppercase tracking-wider text-slate-400 block">Flux Elèctric</span>
               <span className="font-bold text-slate-800 dark:text-slate-100">
@@ -1269,9 +1318,25 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
             </div>
           </div>
 
-          <div className="text-[11px] text-rose-600 dark:text-rose-400 flex items-center gap-1.5 border-t border-slate-100 dark:border-slate-800 pt-2">
-            <Scissors className="w-3.5 h-3.5 shrink-0" />
-            <span><strong>Consell:</strong> Clic dret per desmuntar, o clica un dels seus nodes per reforçar-la en Doble Circuit (x2).</span>
+          <div className="flex items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+            {!hoverLine.isReinforced && onReinforceLine && (
+              <button
+                onClick={() => onReinforceLine(hoverLine.id)}
+                disabled={budgetEuros < reinforceCost}
+                className="flex-1 py-1.5 px-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold text-xs font-mono transition-colors cursor-pointer"
+              >
+                💪 Doble Circuit x2 ({reinforceCost} k€)
+              </button>
+            )}
+            {onRemoveLine && (
+              <button
+                onClick={() => onRemoveLine(hoverLine.id)}
+                className="py-1.5 px-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-600 hover:text-white text-rose-600 dark:text-rose-400 font-bold text-xs font-mono transition-colors cursor-pointer flex items-center justify-center gap-1"
+              >
+                <Scissors className="w-3.5 h-3.5" />
+                <span>Desmuntar (+{refund} k€)</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1281,34 +1346,129 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
   }
 
   // =========================================================================
-  // 4. STANDBY INSPECTOR CARD (LEFT COLUMN)
+  // 4. STANDBY INSPECTOR CARD & QUICK DISPATCH CONSOLE (LEFT COLUMN)
   // =========================================================================
+  const generators = nodes.filter(n => n.type === 'GENERATOR');
+  const consumersInAlert = nodes.filter(n => n.type === 'CONSUMER' && n.demandSlots >= 3);
+
   return (
     <aside className="fixed top-20 left-4 bottom-24 w-84 sm:w-96 max-w-[calc(100vw-2rem)] z-30 flex flex-col gap-3 pointer-events-auto overflow-y-auto pr-1 animate-fade-in font-sans">
       <div className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md rounded-2xl shadow-xl border border-slate-200/90 dark:border-slate-800 p-4 text-xs w-full">
-        <div className="flex items-center gap-2 border-b border-slate-100 dark:border-slate-800 pb-2 mb-2">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-500 to-sky-500 flex items-center justify-center text-white shadow-xs">
-            <Activity className="w-4 h-4" />
-          </div>
-          <div>
-            <h3 className="text-xs sm:text-sm font-bold leading-tight text-slate-800 dark:text-slate-100">
-              Panell de Gestió i Control
-            </h3>
-            <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-              Fes clic a qualsevol node per gestionar-lo
-            </span>
+        <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2 mb-2.5">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-500 to-sky-500 flex items-center justify-center text-white shadow-xs">
+              <Activity className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-xs sm:text-sm font-bold leading-tight text-slate-800 dark:text-slate-100">
+                Despatx Central de Maniobres
+              </h3>
+              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+                Control ràpid de centrals o clica un node al mapa
+              </span>
+            </div>
           </div>
         </div>
 
-        <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs leading-relaxed space-y-2">
-          <p>
-            Fes <strong>clic sobre qualsevol ciutat, central, subestació o polígon</strong> per fixar-ne el panell informatiu i instal·lar-hi millores d'estalvi o eficiència:
-          </p>
-          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 border-t border-slate-200/60 dark:border-slate-700/60 pt-2 space-y-1">
-            <div>☀️ <strong>Ciutats:</strong> Autoconsum Solar, Passivhaus i Comptadors</div>
-            <div>🌱 <strong>Indústria:</strong> Filtres Verds de CO₂ i Interrompibilitat</div>
+        {/* Llista ràpida de Centrals Generadores amb regulador directe i accés a millores */}
+        {generators.length > 0 && (
+          <div className="space-y-2 mb-3">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 font-mono flex items-center justify-between">
+              <span>⚡ Centrals Actives ({generators.length})</span>
+              <span>Potència / Consigna</span>
+            </div>
+            <div className="space-y-1.5 max-h-[245px] overflow-y-auto pr-1">
+              {generators.map((gen) => {
+                const isConn = lines.some(l => !l.isTripped && l.nodeIds.includes(gen.id));
+                const tPct = Math.round(
+                  (gen.throttle !== undefined
+                    ? gen.throttle
+                    : gen.generatorType === 'GAS_COMBINED'
+                      ? (gen.isGasActive ? 0.65 : 0)
+                      : 1.0) * 100
+                );
+                const genIcon =
+                  gen.generatorType === 'NUCLEAR' ? '⚛️' :
+                  gen.generatorType === 'SOLAR' ? '☀️' :
+                  gen.generatorType === 'WIND' ? '💨' :
+                  gen.generatorType === 'HYDRO_PUMP' ? '💧' :
+                  gen.generatorType === 'BIOMASS' ? '🪵' : '🔥';
+
+                return (
+                  <div
+                    key={gen.id}
+                    className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <button
+                        onClick={() => onSelectNode && onSelectNode(gen.id)}
+                        className="font-bold text-slate-800 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 truncate text-left flex items-center gap-1 cursor-pointer"
+                        title="Clica per obrir les millores tecnològiques d'aquesta central"
+                      >
+                        <span>{genIcon}</span>
+                        <span className="truncate">{gen.name}</span>
+                        {gen.hasAutoFrequencyRegulation && (
+                          <span className="px-1 py-0.2 rounded bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 font-mono text-[9px]">
+                            AGC
+                          </span>
+                        )}
+                      </button>
+                      <span className={`font-mono font-bold text-[11px] shrink-0 ${
+                        !isConn ? 'text-amber-500' : gen.currentPower > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                      }`}>
+                        {!isConn ? '⚠️ Sense línia' : `${gen.currentPower} MW (${tPct}%)`}
+                      </span>
+                    </div>
+                    {onSetGeneratorThrottle && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="range"
+                          min="0"
+                          max="100"
+                          value={tPct}
+                          onChange={(e) => onSetGeneratorThrottle(gen.id, Number(e.target.value) / 100)}
+                          className="flex-1 accent-amber-500 h-1.5 cursor-pointer bg-slate-200 dark:bg-slate-700 rounded-lg"
+                        />
+                        <button
+                          onClick={() => onSelectNode && onSelectNode(gen.id)}
+                          className="px-1.5 py-0.5 rounded bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 font-bold text-[10px] cursor-pointer shrink-0"
+                        >
+                          Millores
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Consumidors amb demanda acumulada si n'hi ha */}
+        {consumersInAlert.length > 0 && (
+          <div className="mb-2.5 p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 space-y-1">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400 font-mono">
+              🚨 Nodes amb demanda alta ({consumersInAlert.length})
+            </div>
+            {consumersInAlert.slice(0, 3).map(c => (
+              <button
+                key={c.id}
+                onClick={() => onSelectNode && onSelectNode(c.id)}
+                className="w-full flex items-center justify-between text-[11px] font-bold text-slate-800 dark:text-slate-100 hover:underline cursor-pointer"
+              >
+                <span className="truncate">{c.name}</span>
+                <span className="font-mono text-rose-600 dark:text-rose-400">{c.demandSlots}/{c.maxDemandSlots} paq.</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] leading-relaxed">
+          <div className="font-mono text-slate-500 dark:text-slate-400 space-y-0.5">
+            <div>☀️ <strong>Ciutats:</strong> Autoconsum, Passivhaus, V2G i LED</div>
+            <div>🌱 <strong>Indústria:</strong> Filtres CO₂, Cogeneració i Cold Ironing</div>
             <div>🏥 <strong>Hospitals:</strong> Microxarxa SAI d'Emergència (+45s)</div>
-            <div>🔋 <strong>Subestacions:</strong> Mòduls BESS de Liti per als 50 Hz</div>
+            <div>🤖 <strong>Centrals:</strong> AGC 50 Hz, Hidrogen Verd i Seguidors</div>
           </div>
         </div>
       </div>

@@ -84,14 +84,22 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({
           <div className="p-4 rounded-2xl bg-slate-100 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
             <h3 className="font-bold text-sm text-slate-900 dark:text-white mb-1 flex items-center gap-2">
               <Sun className="w-4 h-4 text-amber-500" />
-              El Cicle Dia/Nit i la Corba de Demanda
+              El Cicle Dia/Nit, Emmagatzematge i Tecnologies PROENCAT 2030
             </h3>
             <p>
               Els parcs solars només generen de dia (màxim a les 13:00). Però el gran pic de consum a les ciutats catalanes arriba al vespre (19:00 - 22:00) quan la gent torna a casa i ja no hi ha sol.
             </p>
-            <p className="mt-1 text-slate-500 dark:text-slate-400">
-              Per cobrir aquest buit, cal usar la <strong>hidroelèctrica reversible</strong> (bombeig al Pirineu), les <strong>bateries de liti</strong> o, en casos extrems, encendre el <strong>cicle combinat de gas</strong> fent clic sobre el seu node (alerta: emet CO₂!).
+            <p className="mt-1.5 text-slate-600 dark:text-slate-300">
+              Fes clic sobre qualsevol node o usa el <strong>Despatx Central</strong> a l'esquerra per:
             </p>
+            <ul className="list-disc list-inside space-y-1 mt-1 text-slate-600 dark:text-slate-300">
+              <li>
+                <strong>Emmagatzematge:</strong> Instal·lar <strong>Bateries BESS de Liti</strong> (Tecla 4) i gestionar el bombament de la <strong>Hidroelèctrica Reversible</strong> (Sallente-Estany Gento i Susqueda).
+              </li>
+              <li>
+                <strong>Automatització i Descarbonització:</strong> Instal·lar el <strong>Regulador Automàtic AGC (50 Hz)</strong> a les centrals, reconvertir el Cicle Combinat a <strong>100% Hidrogen Verd</strong> o activar <strong>Autoconsum, Passivhaus, V2G i SAIs Hospitalaris</strong>.
+              </li>
+            </ul>
           </div>
 
           {/* 4. Defeat Conditions */}

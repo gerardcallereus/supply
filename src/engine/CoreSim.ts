@@ -1093,12 +1093,14 @@ export class CoreSim {
       }
     }
 
-    // Occasional Scheduled Maintenance / Refueling Outages on Nuclear Units (every ~60s in Level >= 2)
-    if (this.currentLevel >= 2) {
+    // Occasional Scheduled Maintenance / Refueling Outages on Connected Active Nuclear Units (every ~60s in Level >= 2)
+    if (this.currentLevel >= 2 && !this.telemetry.activeEvent) {
       this.maintenanceCooldownTimer -= dt;
       if (this.maintenanceCooldownTimer <= 0) {
-        this.maintenanceCooldownTimer = 55 + Math.random() * 25;
-        const nuclearNodes = this.nodes.filter(n => n.generatorType === 'NUCLEAR' && !n.isMaintenanceOutage);
+        this.maintenanceCooldownTimer = 60 + Math.random() * 25;
+        const nuclearNodes = this.nodes.filter(
+          n => n.generatorType === 'NUCLEAR' && !n.isMaintenanceOutage && this.isNodeConnected(n.id) && (n.currentPower || 0) > 100
+        );
         if (nuclearNodes.length > 0) {
           const victim = nuclearNodes[Math.floor(Math.random() * nuclearNodes.length)];
           victim.isMaintenanceOutage = true;
@@ -1325,6 +1327,7 @@ export class CoreSim {
     let hydroMW = 0;
     let gasMW = 0;
     let biomassMW = 0;
+    let greenH2MW = 0;
 
     for (const node of this.nodes) {
       if (node.type !== 'GENERATOR' || !node.generatorType || !this.isNodeConnected(node.id)) continue;
@@ -1348,9 +1351,11 @@ export class CoreSim {
           renewableMW += power;
           break;
         case 'GAS_COMBINED':
-          gasMW += power;
           if (node.hasGreenHydrogen100) {
+            greenH2MW += power;
             renewableMW += power;
+          } else {
+            gasMW += power;
           }
           break;
         case 'BIOMASS':
@@ -1373,6 +1378,16 @@ export class CoreSim {
       { type: 'SOLAR', name: 'Solar FV', icon: '☀️', mw: solarMW, pct: activeGenMW > 0 ? Math.round((solarMW / activeGenMW) * 100) : 0, color: '#EAB308' },
       { type: 'BIOMASS', name: 'Biomassa & Biogàs', icon: '🪵', mw: biomassMW, pct: activeGenMW > 0 ? Math.round((biomassMW / activeGenMW) * 100) : 0, color: '#16A34A' },
     ];
+    if (greenH2MW > 0) {
+      sourcesList.push({
+        type: 'BIOMASS',
+        name: 'Hidrogen Verd (H₂)',
+        icon: '💚',
+        mw: greenH2MW,
+        pct: activeGenMW > 0 ? Math.round((greenH2MW / activeGenMW) * 100) : 0,
+        color: '#10B981',
+      });
+    }
     sourcesList.sort((a, b) => b.mw - a.mw);
     const leader = sourcesList[0].mw > 0 ? sourcesList[0] : null;
 
@@ -1383,6 +1398,7 @@ export class CoreSim {
       hydroMW,
       gasMW,
       biomassMW,
+      greenH2MW,
       sources: sourcesList,
       leader,
     };
@@ -1658,6 +1674,58 @@ export class CoreSim {
     return totalDeficit;
   }
 
+  private getDistributionBranchUnsatisfiedDemand(
+    excludeNodeId: string,
+    startConsumerId: string
+  ): { unsatisfied: number; maxSlotUrgency: number; hasCritical: boolean } {
+    const visited = new Set<string>([excludeNodeId]);
+    const queue: string[] = [startConsumerId];
+    let totalDemandSlots = 0;
+    let totalInFlight = 0;
+    let maxSlotUrgency = 0;
+    let hasCritical = false;
+
+    while (queue.length > 0) {
+      const currId = queue.shift()!;
+      if (visited.has(currId)) continue;
+      visited.add(currId);
+
+      const currNode = this.nodes.find(n => n.id === currId);
+      if (!currNode || currNode.type !== 'CONSUMER') continue;
+
+      totalDemandSlots += currNode.demandSlots;
+      const inFlightToCurr = this.packets.filter(p => p.toNodeId === currId).length;
+      totalInFlight += inFlightToCurr;
+
+      const netNodeSlots = Math.max(0, currNode.demandSlots - inFlightToCurr);
+      if (netNodeSlots > maxSlotUrgency) {
+        maxSlotUrgency = netNodeSlots;
+      }
+      if (currNode.isCriticalAlarm && netNodeSlots > 0) {
+        hasCritical = true;
+      }
+
+      const distLines = this.lines.filter(
+        l => !l.isTripped && l.voltage === 'DISTRIBUTION' && l.nodeIds.includes(currId)
+      );
+      for (const l of distLines) {
+        const nextId = l.nodeIds.find(id => id !== currId);
+        if (nextId && !visited.has(nextId)) {
+          const nextNode = this.nodes.find(n => n.id === nextId);
+          if (nextNode && nextNode.type === 'CONSUMER') {
+            queue.push(nextId);
+          }
+        }
+      }
+    }
+
+    return {
+      unsatisfied: Math.max(0, totalDemandSlots - totalInFlight),
+      maxSlotUrgency,
+      hasCritical,
+    };
+  }
+
   private dispatchPacketsFromQueues(dt: number) {
     // 1. Dispatch from Generators to Substations (espaiat rítmic, sense ràfegues superposades)
     for (const node of this.nodes) {
@@ -1686,45 +1754,43 @@ export class CoreSim {
       }
     }
 
-    // 2. Dispatch from Substations to Consumers and to other Substations (preserving real packet sourceType!)
+    // 2. Dispatch from Substations to Consumers (including multi-hop Consumer-to-Consumer chains) and to other Substations
     for (const node of this.nodes) {
       if (node.type !== 'SUBSTATION' || (node.generationQueue || 0) <= 0) continue;
 
-      // A) First Priority: Connected Consumers amb demanda pendent
-      // REGLA CLAU: S'envia sempre paquet a paquet d'un en un. No s'envien blocs si ja hi ha paquets en camí!
+      // A) First Priority: Connected Consumers (or downstream daisy-chained Consumers) amb demanda pendent
+      // REGLA CLAU: S'envia sempre paquet a paquet d'un en un segons la demanda real pendent a la branca!
       const outgoingDistLines = this.lines.filter(
         l => !l.isTripped && l.voltage === 'DISTRIBUTION' && l.nodeIds.includes(node.id) && l.currentPacketsCount < l.maxCapacity
       );
 
-      // Sort by consumer demand slots descending
-      outgoingDistLines.sort((a, b) => {
-        const idA = a.nodeIds.find(id => id !== node.id)!;
-        const idB = b.nodeIds.find(id => id !== node.id)!;
-        const nodeA = this.nodes.find(n => n.id === idA);
-        const nodeB = this.nodes.find(n => n.id === idB);
-        return (nodeB?.demandSlots || 0) - (nodeA?.demandSlots || 0);
+      const distBranches = outgoingDistLines.map(distLine => {
+        const targetId = distLine.nodeIds.find(id => id !== node.id)!;
+        const stats = this.getDistributionBranchUnsatisfiedDemand(node.id, targetId);
+        return { distLine, targetId, ...stats };
       });
 
-      for (const distLine of outgoingDistLines) {
-        if ((node.generationQueue || 0) <= 0) break;
-        const targetId = distLine.nodeIds.find(id => id !== node.id)!;
-        const targetNode = this.nodes.find(n => n.id === targetId);
-        if (!targetNode || targetNode.demandSlots <= 0) continue;
+      // Sort by critical alarm first, then max slot urgency, then total unsatisfied slots
+      distBranches.sort((a, b) => {
+        if (a.hasCritical !== b.hasCritical) return a.hasCritical ? -1 : 1;
+        if (b.maxSlotUrgency !== a.maxSlotUrgency) return b.maxSlotUrgency - a.maxSlotUrgency;
+        return b.unsatisfied - a.unsatisfied;
+      });
 
-        // Compta quants paquets estan ja volant en camí cap a aquest node consumidor
-        const inFlight = this.packets.filter(p => p.toNodeId === targetId).length;
-        const unsatisfiedSlots = targetNode.demandSlots - inFlight;
+      for (const branch of distBranches) {
+        if ((node.generationQueue || 0) <= 0) break;
+        if (branch.unsatisfied <= 0) continue;
 
         // Espaiat rítmic: no enviar el següent paquet fins que l'anterior hagi avançat prou
         const hasRecentPacket = this.packets.some(
-          p => p.lineId === distLine.id && p.toNodeId === targetId && p.t < 0.25
+          p => p.lineId === branch.distLine.id && p.toNodeId === branch.targetId && p.t < 0.25
         );
 
-        // Només s'envia 1 paquet si hi ha demanda real no coberta per paquets en vol
-        if (unsatisfiedSlots > 0 && !hasRecentPacket) {
+        // Només s'envia 1 paquet si hi ha demanda real no coberta per paquets en vol a la branca
+        if (!hasRecentPacket) {
           node.generationQueue!--;
           const preservedSource = this.popSubstationSourceType(node);
-          this.spawnPacket(distLine, node.id, targetId, preservedSource);
+          this.spawnPacket(branch.distLine, node.id, branch.targetId, preservedSource);
         }
       }
 
@@ -1841,6 +1907,38 @@ export class CoreSim {
     if (node.type === 'CONSUMER') {
       const priceFactor = this.telemetry.marketPriceEurMWh / 65;
 
+      // Evaluate downstream consumer-to-consumer branches connected to this consumer
+      const forwardLines = this.lines.filter(
+        l => !l.isTripped && l.voltage === 'DISTRIBUTION' && l.nodeIds.includes(node.id) && l.id !== packet.lineId && l.currentPacketsCount < l.maxCapacity
+      );
+      const downstreamBranches = forwardLines
+        .map(fLine => {
+          const nextId = fLine.nodeIds.find(id => id !== node.id)!;
+          const nextNode = this.nodes.find(n => n.id === nextId);
+          if (!nextNode || nextNode.type !== 'CONSUMER') return null;
+          const stats = this.getDistributionBranchUnsatisfiedDemand(node.id, nextId);
+          return { fLine, nextId, ...stats };
+        })
+        .filter((b): b is NonNullable<typeof b> => b !== null && b.unsatisfied > 0);
+
+      downstreamBranches.sort((a, b) => {
+        if (a.hasCritical !== b.hasCritical) return a.hasCritical ? -1 : 1;
+        if (b.maxSlotUrgency !== a.maxSlotUrgency) return b.maxSlotUrgency - a.maxSlotUrgency;
+        return b.unsatisfied - a.unsatisfied;
+      });
+
+      const bestDownstream = downstreamBranches[0];
+      const shouldPrioritizeDownstream =
+        bestDownstream &&
+        (node.demandSlots === 0 ||
+          (bestDownstream.hasCritical && !node.isCriticalAlarm) ||
+          bestDownstream.maxSlotUrgency > node.demandSlots + 2);
+
+      if (shouldPrioritizeDownstream && bestDownstream) {
+        this.spawnPacket(bestDownstream.fLine, node.id, bestDownstream.nextId, packet.sourceType);
+        return;
+      }
+
       if (node.demandSlots > 0) {
         node.demandSlots--;
         this.telemetry.scoreMWhDelivered += CONFIG.PACKET_SIZE_MWH;
@@ -1852,20 +1950,9 @@ export class CoreSim {
         return;
       }
 
-      // If this consumer is satisfied, forward surplus packet to connected consumer with unsatisfied demand
-      const forwardLines = this.lines.filter(
-        l => !l.isTripped && l.voltage === 'DISTRIBUTION' && l.nodeIds.includes(node.id) && l.id !== packet.lineId && l.currentPacketsCount < l.maxCapacity
-      );
-      for (const fLine of forwardLines) {
-        const nextId = fLine.nodeIds.find(id => id !== node.id);
-        const nextNode = this.nodes.find(n => n.id === nextId);
-        if (nextNode && nextNode.type === 'CONSUMER') {
-          const inFlightNext = this.packets.filter(p => p.toNodeId === nextId).length;
-          if (nextNode.demandSlots > inFlightNext) {
-            this.spawnPacket(fLine, node.id, nextId!, packet.sourceType);
-            return;
-          }
-        }
+      if (bestDownstream) {
+        this.spawnPacket(bestDownstream.fLine, node.id, bestDownstream.nextId, packet.sourceType);
+        return;
       }
 
       // Retribució base de contracte per mantenir el subministrament constant a la ciutat
@@ -1895,6 +1982,7 @@ export class CoreSim {
       if (bCount > 0 && (node.batteryStorage || 0) < 100) {
         node.batteryStorage = Math.min(100, (node.batteryStorage || 0) + (8 / bCount));
         node.batteryMode = 'CHARGING';
+        node.lastChargedSourceType = packet.sourceType;
         this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'CONVERTER');
         return;
       }
@@ -1938,8 +2026,14 @@ export class CoreSim {
   }
 
   private updateStorage(dt: number) {
-    const isSolarExcess = this.weather.solarIntensity > 0.25 || this.telemetry.gridFrequency > 50.05;
-    const isNightOrPeak = this.telemetry.dayTimeHours >= 18.5 || this.telemetry.dayTimeHours < 7.0 || this.telemetry.gridFrequency < 49.95;
+    const hasGridSurplus =
+      this.telemetry.totalGenerationMW > 0 &&
+      this.telemetry.gridFrequency >= 49.98 &&
+      (this.weather.solarIntensity > 0.25 || this.telemetry.gridFrequency > 50.03);
+    const isNightOrPeak =
+      this.telemetry.dayTimeHours >= 18.5 ||
+      this.telemetry.dayTimeHours < 7.0 ||
+      this.telemetry.gridFrequency < 49.95;
 
     for (const node of this.nodes) {
       const isConnected = this.isNodeConnected(node.id);
@@ -1952,7 +2046,7 @@ export class CoreSim {
         const hMode = node.hydroMode || 'AUTO';
         const isReversibleCapable = node.id === 'gen-hydro-pallars' || Boolean(node.hasHydroPeltonUpgrade);
 
-        if (isReversibleCapable && (hMode === 'PUMPING' || (hMode === 'AUTO' && this.weather.solarIntensity > 0.55))) {
+        if (isReversibleCapable && (hMode === 'PUMPING' || (hMode === 'AUTO' && this.weather.solarIntensity > 0.55 && this.telemetry.gridFrequency >= 49.98))) {
           node.hydroStorage = Math.min(100, (node.hydroStorage || 0) + dt * 2.5);
           if (Math.random() < 0.08) {
             this.spawnParticle(node.pos.x, node.pos.y, '#06B6D4', 'ABSORB');
@@ -1966,16 +2060,15 @@ export class CoreSim {
 
       const bCount = node.batteryCount || (node.hasBattery ? 1 : 0);
       if (bCount > 0) {
-        // Només carrega bateries si el node està connectat a la xarxa i hi ha sol o excedent
-        if (isSolarExcess && (node.batteryStorage || 0) < 100) {
-          node.batteryMode = 'CHARGING';
-          node.batteryStorage = Math.min(100, (node.batteryStorage || 0) + dt * 4.0 * bCount);
-          if (Math.random() < 0.06 * bCount) {
-            this.spawnParticle(node.pos.x, node.pos.y, '#34D399', 'CONVERTER');
-          }
-        } 
-        // Discharging during evening peak, night, or under-frequency when connected
-        else if (isNightOrPeak && (node.batteryStorage || 0) > 0) {
+        const hasLocalUrgentDemand =
+          (node.type === 'CONSUMER' && node.demandSlots >= 2) ||
+          (node.type === 'SUBSTATION' && (node.generationQueue || 0) <= 1 && this.telemetry.gridFrequency < 50.0);
+        const shouldDischarge =
+          (node.batteryStorage || 0) > 0 &&
+          (isNightOrPeak || hasLocalUrgentDemand);
+
+        // 1. Discharging during evening peak, night, under-frequency, or local demand deficit
+        if (shouldDischarge) {
           node.batteryMode = 'DISCHARGING';
           node.batteryStorage = Math.max(0, (node.batteryStorage || 0) - dt * 1.8);
 
@@ -1985,10 +2078,14 @@ export class CoreSim {
 
           if (bessTimer >= bessInterval) {
             bessTimer = 0;
-            // Clear local demand slots if consumer
+            // Clear local demand slots if consumer (and grant tariff revenue for delivered MWh!)
             if (node.type === 'CONSUMER' && node.demandSlots > 0) {
               node.demandSlots = Math.max(0, node.demandSlots - 1);
               this.telemetry.scoreMWhDelivered += CONFIG.PACKET_SIZE_MWH;
+              const priceFactor = this.telemetry.marketPriceEurMWh / 65;
+              const peakRev = Math.round((this.currentLevel === 1 ? 0.80 : 0.55) * priceFactor * 10) / 10;
+              this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros + peakRev) * 10) / 10;
+              this.frameCashflowEuros += peakRev;
               this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'ABSORB');
             }
             // If substation, feed generationQueue so Smart Grid routes to local or MAT needy consumers!
@@ -1997,12 +2094,20 @@ export class CoreSim {
               if (curQ < 5) {
                 node.generationQueue = curQ + 1;
                 if (!node.substationPacketSources) node.substationPacketSources = [];
-                node.substationPacketSources.push('SOLAR');
+                node.substationPacketSources.push(node.lastChargedSourceType || 'SOLAR');
                 this.spawnParticle(node.pos.x, node.pos.y, '#38BDF8', 'CONVERTER');
               }
             }
           }
           this.nodeSpawnTimers.set(bessKey, bessTimer);
+        }
+        // 2. Només carrega bateries si el node està connectat, hi ha generació activa i la xarxa no està en dèficit
+        else if (hasGridSurplus && (node.batteryStorage || 0) < 100) {
+          node.batteryMode = 'CHARGING';
+          node.batteryStorage = Math.min(100, (node.batteryStorage || 0) + dt * (2.5 + 1.0 * bCount));
+          if (Math.random() < 0.06 * bCount) {
+            this.spawnParticle(node.pos.x, node.pos.y, '#34D399', 'CONVERTER');
+          }
         } else {
           node.batteryMode = 'IDLE';
         }
@@ -2141,13 +2246,21 @@ export class CoreSim {
       this.telemetry.overFreqTimer = Math.max(0, this.telemetry.overFreqTimer - dt);
       if (this.telemetry.overFreqTimer <= 0) {
         if (this.telemetry.difficulty === 'AULA') {
-          // In Aula Mode, safety relays automatically trip generation to save the grid
+          // In Aula Mode, safety relays automatically reduce active generation to save the grid
           for (const g of this.nodes.filter(n => n.type === 'GENERATOR')) {
-            g.throttle = Math.max(0, (g.throttle || 1) - 0.4);
-            g.currentPower = Math.round(g.nominalPower * (g.throttle || 0));
+            const curT = g.throttle ?? (g.generatorType === 'GAS_COMBINED' ? (g.isGasActive ? 0.65 : 0) : 0);
+            if (curT > 0) {
+              g.throttle = Math.max(0, Math.round((curT - 0.35) * 100) / 100);
+              g.gasThrottle = g.throttle;
+              if (g.generatorType === 'GAS_COMBINED') {
+                g.isGasActive = g.throttle > 0.01;
+              }
+              g.currentPower = this.isNodeConnected(g.id) ? this.computeGeneratorPowerForThrottle(g, g.throttle) : 0;
+            }
           }
+          this.recomputeGenerationBreakdown();
           this.telemetry.overFreqTimer = 25.0;
-          this.notify("⚠️ Relés de protecció activats: S'ha reduït automàticament la potència per evitar el col·lapse per sobrefreqüència (>50.45 Hz)!", true);
+          this.notify("⚠️ Relés de protecció activats: S'ha reduït automàticament la potència de les centrals actives per evitar el col·lapse per sobrefreqüència (>50.45 Hz)!", true);
         } else {
           this.triggerGameOver('OVERFREQUENCY', undefined, 'overfrequencyExplanation');
           return;
@@ -2898,12 +3011,14 @@ export class CoreSim {
     if (node) {
       if (node.isGasActive) {
         node.isGasActive = false;
+        node.throttle = 0;
         node.gasThrottle = 0;
         this.notify(`🛑 ${node.name}: Central aturada (0 MW - 0 CO₂)`, false);
       } else {
         node.isGasActive = true;
+        node.throttle = 0.65;
         node.gasThrottle = 0.65;
-        this.notify(`🔥 ${node.name}: Central engegada al 65% (559 MW)`, false);
+        this.notify(`🔥 ${node.name}: Central engegada al 65% (${Math.round(node.nominalPower * 0.65)} MW)`, false);
       }
     }
   }

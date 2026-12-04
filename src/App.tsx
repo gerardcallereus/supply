@@ -94,6 +94,14 @@ export const App: React.FC = () => {
 
     // Keyboard shortcuts: 1 for MAT 400 kV, 2 for Distribution 25 kV, 3 for Delete/Scissors, 4 for Battery
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsTutorialOpen(false);
+        setSelectedNodeId(null);
+        return;
+      }
+      if (!simRef.current || simRef.current.gameOver.isOver || simRef.current.levelUpModal?.show) {
+        return;
+      }
       if (e.key === '1') {
         setSelectedTool('MAT');
       } else if (e.key === '2') {
@@ -105,10 +113,15 @@ export const App: React.FC = () => {
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (interactionRef.current.hoverLineId && simRef.current) {
           simRef.current.removeLine(interactionRef.current.hoverLineId);
+          setLines([...simRef.current.lines]);
+          setInventory({ ...simRef.current.inventory });
+          setTelemetry({ ...simRef.current.telemetry });
         }
       } else if (e.key === ' ' || e.key === 'p' || e.key === 'P') {
+        if (e.key === ' ') e.preventDefault();
         if (simRef.current) {
           simRef.current.isPaused = !simRef.current.isPaused;
+          setIsPaused(simRef.current.isPaused);
         }
       }
     };
@@ -163,6 +176,10 @@ export const App: React.FC = () => {
       interactionRef.current.selectedVoltage = selectedTool;
     }
   }, [selectedTool]);
+
+  useEffect(() => {
+    interactionRef.current.selectedNodeId = selectedNodeId;
+  }, [selectedNodeId]);
 
   // Helper to find node under world coordinates (increased hit area to 32px for effortless clicking)
   const getNodeAt = useCallback((worldPos: Point, tolerance: number = 32): GridNode | null => {
@@ -567,6 +584,7 @@ export const App: React.FC = () => {
       <EducationalTooltip
         hoverNode={hoverNode}
         selectedNode={selectedNodeId ? (simRef.current?.nodes.find(n => n.id === selectedNodeId) || null) : null}
+        onSelectNode={(nodeId) => setSelectedNodeId(nodeId)}
         onDeselectNode={() => setSelectedNodeId(null)}
         hoverLine={hoverLine}
         lines={lines}

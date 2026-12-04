@@ -34,6 +34,7 @@ export interface GenerationBreakdown {
   hydroMW: number;
   gasMW: number;
   biomassMW?: number;
+  greenH2MW?: number;
   sources: EnergySourceStats[];
   leader: EnergySourceStats | null;
 }
@@ -106,6 +107,7 @@ export interface GridNode {
   batteryCount?: number;       // Number of BESS battery containers installed (0 to 6 at Substations, 0 to 2 at Consumers)
   batteryStorage?: number;     // 0 to 100% (Grid-Scale lithium battery charge)
   batteryMode?: 'CHARGING' | 'DISCHARGING' | 'IDLE';
+  lastChargedSourceType?: GeneratorType;
   hasSmartMetering?: boolean;  // Reduces peak demand by 30% (Comptadors intel·ligents per estalvi a les llars)
   hasRooftopSolar?: boolean;   // Autoconsum solar a les teulades d'edificis (-30% demanda solar diürna)
   hasThermalInsulation?: boolean; // Aïllament tèrmic Passivhaus (-20% consum continu, +15s inèrcia tèrmica)
@@ -300,5 +302,6 @@ export interface InteractionState {
   dragCurrentWorldPos: Point | null;
   hoverNodeId: string | null;
   hoverLineId: string | null;
+  selectedNodeId?: string | null;
   selectedLineId: string | null;
 }
