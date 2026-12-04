@@ -224,6 +224,8 @@ export class CoreSim {
   private internationalTradesCount = 0;
   private frameCashflowEuros = 0;
   private smoothedCashflowPerSec = 0;
+  private sampleTimer = 0;
+  private frameEmittedCo2Kg = 0;
 
   constructor() {
     this.reset();
@@ -289,9 +291,11 @@ export class CoreSim {
       totalGenerationMW: 0,
       totalDemandMW: 0,
       renewablePercentage: 0,
+      lowCarbonPercentage: 0,
       co2EmissionsAccumulated: 0,
       co2MaxLimit: CONFIG.INITIAL_CO2_LIMIT_KG,
       co2Intensity: 45,
+      co2NetRateKgPerSec: 0,
       scoreMWhDelivered: 0,
       curtailedEnergyMWh: 0,
       budgetEuros: 150,
@@ -370,21 +374,51 @@ export class CoreSim {
     this.telemetry.budgetEuros = Math.max(0, Math.round((this.telemetry.budgetEuros - omCost) * 10) / 10);
     this.frameCashflowEuros -= omCost;
 
-    // Liquidació contínua de la interconnexió MAT amb França (respecta pausa i velocitat)
+    // Liquidació contínua i trànsit físic de paquets de la interconnexió MAT amb França (SE Santa Llogaia)
     if (this.telemetry.interconnFlowMW !== 0) {
-      if (!this.isFranceInterconnConnected()) {
+      const frNode = this.nodes.find(n => n.id === 'sub-figueres-franca');
+      if (!this.isFranceInterconnConnected() || !frNode) {
         this.telemetry.interconnFlowMW = 0;
       } else if (this.telemetry.interconnFlowMW < 0) {
-        // Exportant 300 MW cap a França: ingressos continus segons preu spot
-        const exportRev = (this.telemetry.marketPriceEurMWh * 0.035) * effectiveDt;
-        this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros + exportRev) * 10) / 10;
-        this.frameCashflowEuros += exportRev;
+        // Exportant 300 MW cap a França: drena paquets físics de SE Santa Llogaia i cobra segons disponibilitat
+        let frTimer = (this.nodeSpawnTimers.get('france-interconn') || 0) + effectiveDt;
+        const frInterval = 1600 / 300; // ~5.33s per paquet de 50 MWh
+        if (frTimer >= frInterval) {
+          frTimer = 0;
+          if ((frNode.generationQueue || 0) > 0) {
+            frNode.generationQueue!--;
+            this.popSubstationSourceType(frNode);
+            this.spawnParticle(frNode.pos.x, frNode.pos.y, '#10B981', 'ABSORB');
+          }
+        }
+        this.nodeSpawnTimers.set('france-interconn', frTimer);
+
+        if (this.telemetry.totalGenerationMW > 0 || (frNode.generationQueue || 0) > 0) {
+          const exportRev = (this.telemetry.marketPriceEurMWh * 0.035) * effectiveDt;
+          this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros + exportRev) * 10) / 10;
+          this.frameCashflowEuros += exportRev;
+        }
       } else if (this.telemetry.interconnFlowMW > 0) {
-        // Important 300 MW des de França: cost continu segons preu spot
+        // Important 300 MW des de França: cost continu i injecció física de paquets a SE Santa Llogaia
         const importCost = (this.telemetry.marketPriceEurMWh * 0.04) * effectiveDt;
         if (this.telemetry.budgetEuros >= importCost) {
           this.telemetry.budgetEuros = Math.max(0, Math.round((this.telemetry.budgetEuros - importCost) * 10) / 10);
           this.frameCashflowEuros -= importCost;
+
+          let frTimer = (this.nodeSpawnTimers.get('france-interconn') || 0) + effectiveDt;
+          const frInterval = 1600 / 300;
+          if (frTimer >= frInterval) {
+            frTimer = 0;
+            const maxQ = frNode.maxGenerationQueue || 8;
+            const curQ = frNode.generationQueue || 0;
+            if (curQ < maxQ) {
+              frNode.generationQueue = curQ + 1;
+              if (!frNode.substationPacketSources) frNode.substationPacketSources = [];
+              frNode.substationPacketSources.push('NUCLEAR'); // Mix base francès
+              this.spawnParticle(frNode.pos.x, frNode.pos.y, '#F43F5E', 'CONVERTER');
+            }
+          }
+          this.nodeSpawnTimers.set('france-interconn', frTimer);
         } else {
           this.telemetry.interconnFlowMW = 0;
           this.notify("⚠️ S'ha aturat la importació amb França per falta de pressupost.", true);
@@ -470,6 +504,10 @@ export class CoreSim {
   }
 
   private triggerVictory() {
+    const avgRen = this.renewableSamples.length > 0
+      ? Math.round(this.renewableSamples.reduce((a, b) => a + b, 0) / this.renewableSamples.length)
+      : Math.round(this.telemetry.renewablePercentage);
+
     this.gameOver = {
       isOver: true,
       reason: 'VICTORY',
@@ -478,7 +516,7 @@ export class CoreSim {
       stats: {
         daysSurvived: this.telemetry.dayCount,
         mwhDelivered: this.telemetry.scoreMWhDelivered,
-        renewableAvg: Math.round(this.telemetry.renewablePercentage),
+        renewableAvg: avgRen,
         peakFrequencyDeviation: Math.round(Math.abs(this.telemetry.gridFrequency - 50) * 100) / 100,
         co2Emitted: Math.round(this.telemetry.co2EmissionsAccumulated / 1000),
       }
@@ -1141,6 +1179,44 @@ export class CoreSim {
     return this.lines.some(l => !l.isTripped && l.nodeIds.includes(nodeId));
   }
 
+  // Comprova que el node formi part d'una xarxa amb consum real (o interconnexió d'exportació activa),
+  // evitant que "illes elèctriques" aïllades (ex. central -> subestació sense sortida) alterin els 50 Hz
+  isNodeInActiveSynchronousGrid(nodeId: string): boolean {
+    if (!this.isNodeConnected(nodeId)) return false;
+    const visited = new Set<string>([nodeId]);
+    const queue: string[] = [nodeId];
+
+    while (queue.length > 0) {
+      const currId = queue.shift()!;
+      const currNode = this.nodes.find(n => n.id === currId);
+      if (currNode) {
+        if (currNode.type === 'CONSUMER') return true;
+        if (currNode.id === 'sub-figueres-franca' && this.telemetry.interconnFlowMW !== 0) return true;
+        if (currNode.generatorType === 'HYDRO_PUMP' && (currNode.hydroPumpingLoadMW || 0) > 0 && currId !== nodeId) return true;
+      }
+
+      for (const l of this.lines) {
+        if (l.isTripped || !l.nodeIds.includes(currId)) continue;
+        const nextId = l.nodeIds.find(id => id !== currId);
+        if (nextId && !visited.has(nextId)) {
+          visited.add(nextId);
+          queue.push(nextId);
+        }
+      }
+    }
+    return false;
+  }
+
+  countRiverCrossings(p1: Point, p2: Point): number {
+    let crossings = 0;
+    for (const river of CATALUNYA_RIVERS) {
+      if (countLinePolylineIntersections(p1, p2, river.points) > 0) {
+        crossings += 1;
+      }
+    }
+    return crossings;
+  }
+
   private computeGeneratorPowerForThrottle(node: GridNode, throttle: number): number {
     if (node.isMaintenanceOutage) return 0;
     switch (node.generatorType) {
@@ -1200,6 +1276,7 @@ export class CoreSim {
     let hydroMW = 0;
     let gasMW = 0;
     let biomassMW = 0;
+    this.frameEmittedCo2Kg = 0;
 
     for (const node of this.nodes) {
       if (node.type !== 'GENERATOR' || !node.generatorType) continue;
@@ -1276,15 +1353,16 @@ export class CoreSim {
         }
         case 'GAS_COMBINED':
           if (power > 0) {
-            gasMW += power;
             if (node.hasGreenHydrogen100) {
               // 100% Hidrogen Verd / Biometà renovable: 0 emissions fòssils i compta com a renovable
               renewableMW += power;
             } else {
+              gasMW += power;
               // 450 g CO2 / kWh (o 270 g amb hibridació 20% hidrogen verd: -40%)
               const co2Factor = node.hasGasHydrogenMix ? 0.27 : 0.45;
               const emittedKg = (power * 1000 * co2Factor * (dt / 3600));
               this.telemetry.co2EmissionsAccumulated += emittedKg;
+              this.frameEmittedCo2Kg += emittedKg;
               // EU ETS Carbon Market Penalty
               const etsCost = (emittedKg / 1000) * 1.8;
               this.telemetry.etsPenaltyEuros = Math.round((this.telemetry.etsPenaltyEuros + etsCost) * 10) / 10;
@@ -1321,26 +1399,11 @@ export class CoreSim {
       }
     }
 
-    // Absorció natural de CO2 per la massa forestal i sumidors naturals de Catalunya (64% del territori català és bosc)
-    // Quan no s'està cremant gas (0 MW), els boscos i conreus absorbeixen activament el CO2 acumulat (-65 kg/s), superant les emissions industrials residuals
-    if (gasMW === 0 && this.telemetry.co2EmissionsAccumulated > 0) {
-      const naturalAbsorptionKg = 65 * dt;
-      this.telemetry.co2EmissionsAccumulated = Math.max(0, this.telemetry.co2EmissionsAccumulated - naturalAbsorptionKg);
-    }
-
     this.recomputeGenerationBreakdown();
-    this.renewableSamples.push(this.telemetry.renewablePercentage);
-
-    // Dynamic CO2 Alert Levels (Protocol d'Episodis Ambientals de Catalunya)
-    const co2Ratio = this.telemetry.co2EmissionsAccumulated / this.telemetry.co2MaxLimit;
-    if (co2Ratio >= 0.88) {
-      this.telemetry.co2AlertLevel = 'EMERGENCY';
-    } else if (co2Ratio >= 0.70) {
-      this.telemetry.co2AlertLevel = 'EPISODE';
-    } else if (co2Ratio >= 0.45) {
-      this.telemetry.co2AlertLevel = 'PREVENTIVE';
-    } else {
-      this.telemetry.co2AlertLevel = 'OPTIMAL';
+    this.sampleTimer += dt;
+    if (this.sampleTimer >= 1.0) {
+      this.sampleTimer = 0;
+      this.renewableSamples.push(this.telemetry.renewablePercentage);
     }
   }
 
@@ -1356,7 +1419,7 @@ export class CoreSim {
     let greenH2MW = 0;
 
     for (const node of this.nodes) {
-      if (node.type !== 'GENERATOR' || !node.generatorType || !this.isNodeConnected(node.id)) continue;
+      if (node.type !== 'GENERATOR' || !node.generatorType || !this.isNodeInActiveSynchronousGrid(node.id)) continue;
       const power = node.currentPower || 0;
       activeGenMW += power;
 
@@ -1394,6 +1457,9 @@ export class CoreSim {
     this.telemetry.totalGenerationMW = activeGenMW;
     this.telemetry.renewablePercentage = activeGenMW > 0
       ? Math.round((renewableMW / activeGenMW) * 100)
+      : 0;
+    this.telemetry.lowCarbonPercentage = activeGenMW > 0
+      ? Math.round(((renewableMW + nuclearMW) / activeGenMW) * 100)
       : 0;
 
     const sourcesList: EnergySourceStats[] = [
@@ -1528,20 +1594,20 @@ export class CoreSim {
           demandMultiplier *= Math.max(0.60, 1 - (this.weather.solarIntensity * 0.35));
         }
       } else if (node.consumerType === 'RESIDENTIAL') {
+        const lvl = this.currentLevel;
         if (hour >= 7 && hour < 9) {
-          demandMultiplier = this.currentLevel === 1 ? 0.50 : 0.85;
+          demandMultiplier = lvl === 1 ? 0.50 : lvl === 2 ? 0.68 : lvl === 3 ? 0.78 : 0.85;
         } else if (hour >= 18.5 && hour < 22.5) {
-          demandMultiplier = this.currentLevel === 1
-            ? (node.hasSmartMetering ? 0.45 : 0.55)
-            : (node.hasSmartMetering ? 0.75 : 1.15);
+          const baseEveningPeak = lvl === 1 ? 0.55 : lvl === 2 ? 0.82 : lvl === 3 ? 0.98 : 1.12;
+          demandMultiplier = node.hasSmartMetering ? baseEveningPeak * 0.70 : baseEveningPeak;
           // Vehicle-to-Grid (V2G): descarrega cotxes elèctrics ciutadans durant el pic del vespre
           if (node.hasV2G) {
             demandMultiplier *= 0.75;
           }
         } else if (hour >= 1 && hour < 6) {
-          demandMultiplier = this.currentLevel === 1 ? 0.30 : 0.35;
+          demandMultiplier = lvl === 1 ? 0.30 : 0.35;
         } else {
-          demandMultiplier = this.currentLevel === 1 ? 0.45 : 0.65;
+          demandMultiplier = lvl === 1 ? 0.45 : lvl === 2 ? 0.55 : 0.65;
         }
 
         if (this.telemetry.activeEvent?.type === 'HEAT_WAVE') {
@@ -1587,7 +1653,7 @@ export class CoreSim {
 
       // Direct industrial process emissions (chemical cracking, industrial heat in heavy factories)
       if ((node.consumerType === 'INDUSTRIAL' || node.id === 'cons-petroquimic') && isConnected && node.currentPower > 0 && !node.hasPortElectrification) {
-        let emissionFactor = 0.15;
+        let emissionFactor = 0.045;
         if (node.hasEcoFilters) {
           emissionFactor *= 0.30; // -70% emissions amb filtres verds i calderes electrificades
         }
@@ -1596,6 +1662,7 @@ export class CoreSim {
         }
         const indEmittedKg = (node.currentPower * 1000 * emissionFactor * (dt / 3600));
         this.telemetry.co2EmissionsAccumulated += indEmittedKg;
+        this.frameEmittedCo2Kg += indEmittedKg;
         const indEts = (indEmittedKg / 1000) * 0.8;
         this.telemetry.etsPenaltyEuros = Math.round((this.telemetry.etsPenaltyEuros + indEts) * 10) / 10;
         this.telemetry.budgetEuros = Math.max(0, Math.round((this.telemetry.budgetEuros - indEts) * 10) / 10);
@@ -1639,6 +1706,43 @@ export class CoreSim {
 
     this.telemetry.totalDemandMW = totalDemandMW;
     this.telemetry.blackoutRiskNodeId = worstNode ? worstNode.id : null;
+
+    // Balanç continu de CO₂: embornals forestals de Catalunya (sempre actius) + renovació atmosfèrica escalada al nivell
+    const forestSinkKgPerSec = 32 + (this.currentLevel - 1) * 10;
+    const fossilGasMW = this.telemetry.generationBreakdown?.gasMW || 0;
+    const fossilShare = this.telemetry.totalGenerationMW > 0
+      ? fossilGasMW / this.telemetry.totalGenerationMW
+      : (fossilGasMW > 0 ? 1 : 0);
+    const cleanAirFactor = Math.max(0, 1 - fossilShare * 3.5);
+    const dispersionKgPerSec = this.telemetry.co2EmissionsAccumulated > 0
+      ? cleanAirFactor * (this.telemetry.co2MaxLimit * 0.024)
+      : 0;
+    const totalSinkKgPerSec = forestSinkKgPerSec + dispersionKgPerSec;
+
+    if (this.telemetry.co2EmissionsAccumulated > 0) {
+      this.telemetry.co2EmissionsAccumulated = Math.max(
+        0,
+        this.telemetry.co2EmissionsAccumulated - totalSinkKgPerSec * dt
+      );
+    }
+
+    if (dt > 0.0001) {
+      const emittedPerSec = this.frameEmittedCo2Kg / dt;
+      const effectiveRemoval = this.telemetry.co2EmissionsAccumulated > 0 ? totalSinkKgPerSec : Math.min(emittedPerSec, forestSinkKgPerSec);
+      this.telemetry.co2NetRateKgPerSec = Math.round((emittedPerSec - effectiveRemoval) * 10) / 10;
+    }
+
+    // Dynamic CO2 Alert Levels (Protocol d'Episodis Ambientals de Catalunya)
+    const co2Ratio = this.telemetry.co2EmissionsAccumulated / this.telemetry.co2MaxLimit;
+    if (co2Ratio >= 0.88) {
+      this.telemetry.co2AlertLevel = 'EMERGENCY';
+    } else if (co2Ratio >= 0.70) {
+      this.telemetry.co2AlertLevel = 'EPISODE';
+    } else if (co2Ratio >= 0.45) {
+      this.telemetry.co2AlertLevel = 'PREVENTIVE';
+    } else {
+      this.telemetry.co2AlertLevel = 'OPTIMAL';
+    }
   }
 
   private popSubstationSourceType(substation: GridNode): GeneratorType {
@@ -1664,6 +1768,9 @@ export class CoreSim {
     if (!neighborNode) return 0;
     if (neighborNode.type === 'SUBSTATION') {
       totalDeficit -= (neighborNode.generationQueue || 0);
+      if (neighborNode.id === 'sub-figueres-franca' && this.telemetry.interconnFlowMW < 0) {
+        totalDeficit += 4;
+      }
     } else if (neighborNode.type === 'CONSUMER') {
       totalDeficit += neighborNode.demandSlots;
     } else if (neighborNode.generatorType === 'HYDRO_PUMP' && (neighborNode.hydroPumpingLoadMW || 0) > 0) {
@@ -1690,6 +1797,9 @@ export class CoreSim {
           totalDeficit += otherNode.demandSlots;
         } else if (otherNode.type === 'SUBSTATION') {
           totalDeficit -= (otherNode.generationQueue || 0);
+          if (otherNode.id === 'sub-figueres-franca' && this.telemetry.interconnFlowMW < 0) {
+            totalDeficit += 4;
+          }
           queue.push(otherId);
         } else if (otherNode.type === 'GENERATOR' && otherNode.generatorType === 'HYDRO_PUMP' && (otherNode.hydroPumpingLoadMW || 0) > 0) {
           totalDeficit += 3;
@@ -2073,14 +2183,20 @@ export class CoreSim {
         const isReversibleCapable = node.id === 'gen-hydro-pallars' || Boolean(node.hasHydroPeltonUpgrade);
 
         if (isReversibleCapable && (hMode === 'PUMPING' || (hMode === 'AUTO' && this.weather.solarIntensity > 0.55 && this.telemetry.gridFrequency >= 49.98))) {
-          node.hydroStorage = Math.min(100, (node.hydroStorage || 0) + dt * 2.5);
-          if (Math.random() < 0.08) {
+          // Cabal natural pirinenc suau + bombament actiu només si hi ha generació real disponible a la xarxa síncrona
+          const hasPowerToPump = this.isNodeInActiveSynchronousGrid(node.id) && this.telemetry.totalGenerationMW >= Math.max(150, this.telemetry.totalDemandMW * 0.85);
+          const pumpRate = 0.25 + (hasPowerToPump ? 0.95 : 0);
+          node.hydroStorage = Math.min(100, (node.hydroStorage || 0) + dt * pumpRate);
+          if (hasPowerToPump && Math.random() < 0.08) {
             this.spawnParticle(node.pos.x, node.pos.y, '#06B6D4', 'ABSORB');
           }
         } else if (hMode === 'TURBO' && (node.hydroStorage || 0) > 0) {
           node.hydroStorage = Math.max(0, (node.hydroStorage || 0) - dt * 2.4 * (node.throttle ?? 1));
         } else if ((hMode === 'TURBINING' || hMode === 'AUTO') && node.currentPower > 0) {
           node.hydroStorage = Math.max(0, (node.hydroStorage || 0) - dt * 1.1 * (node.throttle ?? 1));
+        } else if (node.currentPower === 0 && (node.hydroStorage || 0) < 100) {
+          // Aportació fluvial natural de muntanya quan les comportes estan tancades
+          node.hydroStorage = Math.min(100, (node.hydroStorage || 0) + dt * 0.15);
         }
       }
 
@@ -2158,7 +2274,7 @@ export class CoreSim {
     // Suport ràpid de freqüència per part de les bateries BESS connectades (FCR - Frequency Containment Reserve)
     let batteryDischargeMW = 0;
     for (const node of this.nodes) {
-      if (this.isNodeConnected(node.id) && node.batteryMode === 'DISCHARGING' && (node.batteryStorage || 0) > 0) {
+      if (this.isNodeInActiveSynchronousGrid(node.id) && node.batteryMode === 'DISCHARGING' && (node.batteryStorage || 0) > 0) {
         const bCount = node.batteryCount || (node.hasBattery ? 1 : 0);
         batteryDischargeMW += bCount * 120; // 120 MW de suport ràpid per mòdul
       }
@@ -2166,11 +2282,11 @@ export class CoreSim {
 
     // -------------------------------------------------------------------------
     // REGULACIÓ AUTOMÀTICA DE FREQÜÈNCIA / AGC (Automatic Generation Control)
-    // Només regula centrals connectades a la xarxa i sempre respectant la meteorologia!
+    // Només regula centrals dins la xarxa síncrona activa i sempre respectant la meteorologia!
     // -------------------------------------------------------------------------
     const agcPlants = this.nodes.filter(
       n => n.type === 'GENERATOR' &&
-           this.isNodeConnected(n.id) &&
+           this.isNodeInActiveSynchronousGrid(n.id) &&
            (n.hasAutoFrequencyRegulation || (n.generatorType === 'HYDRO_PUMP' && n.hydroMode === 'AUTO')) &&
            !n.isMaintenanceOutage
     );
@@ -2417,16 +2533,18 @@ export class CoreSim {
       }
     }
 
-    // 4. CÀLCUL DE DISTÀNCIA FÍSICA EN QUILÒMETRES (KM) I VALIDACIÓ DE PRESSUPOST DE CABLE
+    // 4. CÀLCUL DE DISTÀNCIA FÍSICA EN QUILÒMETRES (KM), ENCREUAMENTS FLUVIALS I VALIDACIÓ DE PRESSUPOST
     const dx = n1.pos.x - n2.pos.x;
     const dy = n1.pos.y - n2.pos.y;
     const pixelDist = Math.sqrt(dx * dx + dy * dy);
     const lengthKm = Math.max(3, Math.round(pixelDist * CONFIG.KM_PER_COORD_UNIT));
+    const riverCrossings = this.countRiverCrossings(n1.pos, n2.pos);
+    const riverCost = riverCrossings * 4;
 
-    // A) Validació de pressupost econòmic d'instal·lació
-    const layingCost = Math.round(lengthKm * (voltage === 'MAT' ? 0.35 : 0.20) * 10) / 10;
+    // A) Validació de pressupost econòmic d'instal·lació (inclou torres especials si creua grans rius)
+    const layingCost = Math.round((lengthKm * (voltage === 'MAT' ? 0.35 : 0.20) + riverCost) * 10) / 10;
     if (this.telemetry.budgetEuros < layingCost) {
-      const msg = `⚠️ Pressupost insuficient! Estendre aquesta línia costa ${layingCost} k€ d'obra civil (en tens ${Math.round(this.telemetry.budgetEuros)} k€). Lliura energia per guanyar fons!`;
+      const msg = `⚠️ Pressupost insuficient! Estendre aquesta línia costa ${layingCost} k€ d'obra civil${riverCrossings > 0 ? ` (inclou ${riverCrossings} pas de riu)` : ''} i en tens ${Math.round(this.telemetry.budgetEuros)} k€.`;
       this.notify(msg, true);
       return { success: false, error: 'insufficient_budget', message: msg };
     }
@@ -2462,6 +2580,7 @@ export class CoreSim {
       isTripped: false,
       tripTimer: 0,
       lengthKm,
+      riverCrossings,
       pulsePhase: 0,
     };
 
@@ -2470,10 +2589,11 @@ export class CoreSim {
     if (voltage === 'MAT') this.inventory.matKmUsed += lengthKm;
     else this.inventory.distKmUsed += lengthKm;
 
+    const riverNote = riverCrossings > 0 ? ` • 🌊 ${riverCrossings} pas de riu` : '';
     if (voltage === 'DISTRIBUTION') {
-      this.notify(`✅ Línia de Distribució (25 kV) estesa (${lengthKm} km • cost: ${layingCost} k€).`, false);
+      this.notify(`✅ Línia de Distribució (25 kV) estesa (${lengthKm} km${riverNote} • cost: ${layingCost} k€).`, false);
     } else {
-      this.notify(`✅ Línia MAT (400 kV) estesa (${lengthKm} km • cost: ${layingCost} k€).`, false);
+      this.notify(`✅ Línia MAT (400 kV) estesa (${lengthKm} km${riverNote} • cost: ${layingCost} k€).`, false);
     }
 
     return { success: true };
@@ -2492,7 +2612,8 @@ export class CoreSim {
     if (line.voltage === 'MAT') this.inventory.matKmUsed = Math.max(0, this.inventory.matKmUsed - line.lengthKm);
     else this.inventory.distKmUsed = Math.max(0, this.inventory.distKmUsed - line.lengthKm);
 
-    const layingCost = Math.round(line.lengthKm * (line.voltage === 'MAT' ? 0.35 : 0.20) * 10) / 10;
+    const riverCost = (line.riverCrossings || 0) * 4;
+    const layingCost = Math.round((line.lengthKm * (line.voltage === 'MAT' ? 0.35 : 0.20) + riverCost) * 10) / 10;
     const refund = Math.round(layingCost * 0.70 * 10) / 10;
     this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros + refund) * 10) / 10;
 

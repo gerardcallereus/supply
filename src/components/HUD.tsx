@@ -229,23 +229,33 @@ export const HUD: React.FC<HUDProps> = ({
 
         {/* SECCIÓ DRETA: MIX ELÈCTRIC, CO2, PRESSUPOST I BATERIES */}
         <div className="flex items-center gap-3 shrink-0">
-          {/* Indicador del Mix Elèctric */}
+          {/* Indicador rigorós: Renovable vs Sense CO2 */}
           <div
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-xs font-bold"
-            title="Mix Elèctric: Sempre visible a la dreta sota el mercat"
+            title="Renovable (Sol, Vent, Aigua, Biomassa, H₂) vs. Lliure de CO₂ (inclou Nuclear, que no emet CO₂ però no és renovable)"
           >
-            <Layers className="w-4 h-4 text-indigo-500" />
-            <span className="hidden sm:inline">Mix:</span>
-            <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-xs font-mono">
-              {telemetry.renewablePercentage}% Net
+            <Layers className="w-4 h-4 text-indigo-500 shrink-0" />
+            <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-xs font-mono" title="Quota d'energia 100% Renovable">
+              {telemetry.renewablePercentage}% Ren.
+            </span>
+            <span className="hidden xl:inline px-1.5 py-0.5 rounded-md bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 text-xs font-mono" title="Quota d'energia sense emissions de CO₂ (Renovable + Nuclear)">
+              {telemetry.lowCarbonPercentage ?? telemetry.renewablePercentage}% 0-CO₂
             </span>
           </div>
 
-          {/* Píndola de CO2 */}
-          <div className="flex items-center gap-1.5" title={`Emissions de CO₂: ${co2Pct}% del límit permissible.`}>
+          {/* Píndola de CO2 amb tendència en temps real */}
+          <div
+            className="flex items-center gap-1.5"
+            title={`Emissions acumulades de CO₂: ${co2Pct}% del límit (${Math.round(telemetry.co2EmissionsAccumulated / 1000)} / ${Math.round(telemetry.co2MaxLimit / 1000)} t). Balanç actual: ${(telemetry.co2NetRateKgPerSec || 0) > 0 ? '+' : ''}${telemetry.co2NetRateKgPerSec || 0} kg/s`}
+          >
             <span className={`px-2.5 py-1 rounded-xl text-xs font-bold border ${co2Badge.style} flex items-center gap-1.5`}>
               <Flame className="w-3.5 h-3.5 text-orange-500" />
               <span>CO₂ {co2Pct}%</span>
+              {!isPaused && co2Pct > 0 && telemetry.co2NetRateKgPerSec !== undefined && telemetry.co2NetRateKgPerSec < -5 && (
+                <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono" title="Els boscos i l'aire net estan reduint el CO₂ acumulat">
+                  ↓
+                </span>
+              )}
             </span>
           </div>
 
@@ -320,6 +330,16 @@ export const HUD: React.FC<HUDProps> = ({
             <span className="text-xl">📈</span>
             <div className="flex-1">
               <strong>SOBREFREQÜÈNCIA CRÍTICA ({telemetry.gridFrequency.toFixed(2)} Hz):</strong> Excés de generació! Redueix potència al panell de gestió de les centrals ({Math.ceil(telemetry.overFreqTimer)}s).
+            </div>
+          </div>
+        )}
+
+        {/* ALERTA DE SUBFREQÜÈNCIA (<49.50 Hz) */}
+        {telemetry.gridFrequency <= 49.50 && (
+          <div className="max-w-md w-full bg-amber-600/95 text-white font-bold px-4 py-3 rounded-2xl shadow-2xl border border-amber-300 flex items-center gap-3 backdrop-blur-md text-xs sm:text-sm pointer-events-auto leading-relaxed">
+            <span className="text-xl">📉</span>
+            <div className="flex-1">
+              <strong>SUBFREQÜÈNCIA ({telemetry.gridFrequency.toFixed(2)} Hz):</strong> La demanda supera la generació activa! Puja potència a les centrals, turbina aigua o instal·la bateries BESS.
             </div>
           </div>
         )}
@@ -513,19 +533,31 @@ export const HUD: React.FC<HUDProps> = ({
 
         {/* TARGETA 2: GRÀFICA DE SECTORS DEL MIX ELÈCTRIC EN TEMPS REAL (SEMPRE VISIBLE) */}
         <div className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md rounded-2xl shadow-xl border border-slate-200/90 dark:border-slate-800 p-4 pointer-events-auto text-xs">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center justify-between mb-3 gap-1">
             <div className="font-extrabold text-sm sm:text-base text-slate-900 dark:text-white flex items-center gap-2">
-              <Layers className="w-5 h-5 text-indigo-500" />
-              <span>Mix Elèctric en Temps Real</span>
+              <Layers className="w-5 h-5 text-indigo-500 shrink-0" />
+              <span>Mix Elèctric</span>
             </div>
-            <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-mono font-bold text-xs">
-              {telemetry.renewablePercentage}% Net
-            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <span
+                className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-mono font-bold text-[11px]"
+                title="Fonts 100% Renovables (Sol, Vent, Aigua, Biomassa, H₂ Verd)"
+              >
+                {telemetry.renewablePercentage}% Ren.
+              </span>
+              <span
+                className="px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 font-mono font-bold text-[11px]"
+                title="Generació Lliure d'Emissions de CO₂ (Renovable + Nuclear)"
+              >
+                {telemetry.lowCarbonPercentage ?? telemetry.renewablePercentage}% 0-CO₂
+              </span>
+            </div>
           </div>
 
           <MixDonutChart
             breakdown={telemetry.generationBreakdown}
             totalMW={telemetry.totalGenerationMW}
+            renewablePct={telemetry.renewablePercentage}
           />
         </div>
 

@@ -12,6 +12,8 @@ import {
 } from '../types';
 import { I18N_TEXTS } from '../i18n';
 import { CONFIG } from '../constants';
+import { CATALUNYA_RIVERS } from '../utils/catalunyaGeography';
+import { countLinePolylineIntersections } from '../utils/geometry';
 import { 
   Zap, 
   AlertTriangle, 
@@ -160,8 +162,18 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
       dragState.currentWorldPos.y - startNode.pos.y
     );
     const distKm = Math.max(3, Math.round(distPx * CONFIG.KM_PER_COORD_UNIT));
-    const layingCost = Math.round(distKm * (isMAT ? 0.35 : 0.20) * 10) / 10;
-    const lossPct = isMAT ? (distKm * 0.015).toFixed(1) : (distKm * 0.08).toFixed(1);
+    let riverCrossings = 0;
+    for (const r of CATALUNYA_RIVERS) {
+      if (countLinePolylineIntersections(startNode.pos, dragState.currentWorldPos, r.points) > 0) {
+        riverCrossings += 1;
+      }
+    }
+    const layingCost = Math.round((distKm * (isMAT ? 0.35 : 0.20) + riverCrossings * 4) * 10) / 10;
+    // Exact physical Joule dissipation probability matching CoreSim.updatePackets: 1 - exp(-(L/100)*lossRate*(L/speed))
+    const lossRate = isMAT ? CONFIG.JOULE_LOSS_PROB_PER_100PX_MAT : CONFIG.JOULE_LOSS_PROB_PER_100PX_DIST;
+    const pktSpeed = isMAT ? CONFIG.PACKET_SPEED_MAT : CONFIG.PACKET_SPEED_DIST;
+    const realLossProb = 1 - Math.exp(-((distPx / 100) * lossRate) * (distPx / pktSpeed));
+    const lossPct = (realLossProb * 100).toFixed(1);
 
     // Cable stock & rules validation
     let validation = { ok: true, msg: 'Arrossega fins a la destinació i deixa anar per establir connexió.', isPending: true };
@@ -238,10 +250,12 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
             </div>
             <div className="flex items-center justify-between border-t border-slate-200/60 dark:border-slate-700/60 pt-1 mt-1">
               <span className="text-slate-400">Cost d'obra civil:</span>
-              <span className="font-bold text-slate-900 dark:text-slate-100">{layingCost} k€</span>
+              <span className="font-bold text-slate-900 dark:text-slate-100">
+                {layingCost} k€ {riverCrossings > 0 ? `(🌊 ${riverCrossings} riu)` : ''}
+              </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Pèrdues Joule:</span>
+              <span className="text-slate-400">Pèrdues Joule reals:</span>
               <span className="font-semibold text-orange-600 dark:text-orange-400">~{lossPct}%</span>
             </div>
           </div>
@@ -1196,7 +1210,7 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
                       const otherId = line.nodeIds.find(id => id !== activeNode.id);
                       const otherNode = nodes.find(n => n.id === otherId);
                       const isMAT = line.voltage === 'MAT';
-                      const layingCost = Math.round(line.lengthKm * (isMAT ? 0.35 : 0.20) * 10) / 10;
+                      const layingCost = Math.round((line.lengthKm * (isMAT ? 0.35 : 0.20) + (line.riverCrossings || 0) * 4) * 10) / 10;
                       const refund = Math.round(layingCost * 0.70 * 10) / 10;
                       const reinforceCost = Math.max(20, Math.round(line.lengthKm * (isMAT ? 0.25 : 0.15)));
                       return (
@@ -1265,9 +1279,13 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
     const isMAT = hoverLine.voltage === 'MAT';
     const n1 = nodes.find(n => n.id === hoverLine.nodeIds[0]);
     const n2 = nodes.find(n => n.id === hoverLine.nodeIds[1]);
-    const layingCost = Math.round(hoverLine.lengthKm * (isMAT ? 0.35 : 0.20) * 10) / 10;
+    const layingCost = Math.round((hoverLine.lengthKm * (isMAT ? 0.35 : 0.20) + (hoverLine.riverCrossings || 0) * 4) * 10) / 10;
     const refund = Math.round(layingCost * 0.70 * 10) / 10;
     const reinforceCost = Math.max(20, Math.round(hoverLine.lengthKm * (isMAT ? 0.25 : 0.15)));
+    const hoverDistPx = hoverLine.lengthKm / CONFIG.KM_PER_COORD_UNIT;
+    const hoverLossRate = isMAT ? CONFIG.JOULE_LOSS_PROB_PER_100PX_MAT : CONFIG.JOULE_LOSS_PROB_PER_100PX_DIST;
+    const hoverSpeed = isMAT ? CONFIG.PACKET_SPEED_MAT : CONFIG.PACKET_SPEED_DIST;
+    const hoverLossPct = ((1 - Math.exp(-((hoverDistPx / 100) * hoverLossRate) * (hoverDistPx / hoverSpeed))) * 100).toFixed(1);
 
     return (
       <aside className="fixed top-20 left-4 bottom-24 w-84 sm:w-96 max-w-[calc(100vw-2rem)] z-30 flex flex-col gap-3 pointer-events-auto overflow-y-auto pr-1 animate-fade-in font-sans">
@@ -1303,17 +1321,23 @@ export const EducationalTooltip: React.FC<EducationalTooltipProps> = ({
             {isMAT ? t.highVoltageExplain : t.distVoltageExplain}
           </p>
 
-          <div className="grid grid-cols-2 gap-2 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl font-mono text-[11px] mb-2.5 border border-slate-200 dark:border-slate-700">
+          <div className="grid grid-cols-3 gap-2 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl font-mono text-[11px] mb-2.5 border border-slate-200 dark:border-slate-700">
             <div>
               <span className="text-[9px] uppercase tracking-wider text-slate-400 block">Flux Elèctric</span>
               <span className="font-bold text-slate-800 dark:text-slate-100">
-                {hoverLine.currentPacketsCount} / {hoverLine.maxCapacity} paquets
+                {hoverLine.currentPacketsCount}/{hoverLine.maxCapacity} paq.
               </span>
             </div>
             <div>
-              <span className="text-[9px] uppercase tracking-wider text-slate-400 block">Secció del Cable</span>
+              <span className="text-[9px] uppercase tracking-wider text-slate-400 block">Efecte Joule</span>
+              <span className="font-bold text-orange-600 dark:text-orange-400">
+                ~{hoverLossPct}%
+              </span>
+            </div>
+            <div>
+              <span className="text-[9px] uppercase tracking-wider text-slate-400 block">Secció</span>
               <span className="font-bold text-indigo-600 dark:text-indigo-400">
-                {hoverLine.isReinforced ? '💪 Doble Circuit (x2)' : 'Circuit Simple'}
+                {hoverLine.isReinforced ? '💪 Doble x2' : 'Simple'}
               </span>
             </div>
           </div>

@@ -115,14 +115,14 @@ export interface GridNode {
   hasHospitalMicrogrid?: boolean; // Microxarxa SAI d'emergència per a hospitals/aeroports (45s protecció)
   hasAutoFrequencyRegulation?: boolean; // Regulador Automàtic AGC: ajusta la potència per clavar la freqüència a 50 Hz
   hasSolarTrackers?: boolean;      // SOLAR: Seguidors solars a 1 eix (+25% matí/tarda)
-  hasLowWindBlades?: boolean;      // WIND: Pales de baix vent (+35% brisa suau)
-  hasHydroPeltonUpgrade?: boolean; // HYDRO: Turbines Pelton sobredimensionades (+30% MW pic)
+  hasLowWindBlades?: boolean;      // WIND: Pales de baix vent (+20% i arrencada a 7 km/h)
+  hasHydroPeltonUpgrade?: boolean; // HYDRO: Grup turbina-bomba Pelton (+20% MW pic i bombeig)
   hasGasHydrogenMix?: boolean;     // GAS: Hibridació amb Hidrogen Verd (-40% CO2)
-  hasNuclearUprate?: boolean;      // NUCLEAR: Uprate tèrmic (+15% potència base)
+  hasNuclearUprate?: boolean;      // NUCLEAR: Uprate tèrmic (+10% potència base)
   hasBiomassGasifier?: boolean;    // BIOMASSA: Gasificador d'alta eficiència i cogeneració (+20% MW)
-  hasV2G?: boolean;                // RESIDENTIAL: Carregadors bidireccionals Vehicle-to-Grid
-  hasSmartLED?: boolean;           // RESIDENTIAL: Enllumenat públic LED intel·ligent (-15% consum nit)
-  hasHeatRecovery?: boolean;       // INDUSTRIAL: Recuperació de calor i cogeneració (-18% consum)
+  hasV2G?: boolean;                // RESIDENTIAL: Carregadors bidireccionals Vehicle-to-Grid (-25% pic vespre)
+  hasSmartLED?: boolean;           // RESIDENTIAL: Enllumenat públic LED intel·ligent (-20% consum nit)
+  hasHeatRecovery?: boolean;       // INDUSTRIAL: Recuperació de calor i cogeneració (-25% consum, -30% CO2)
   hasGreenHydrogen100?: boolean;   // GAS: Reconversió total 100% Hidrogen Verd / Biometà (0 g CO2)
   hasPortElectrification?: boolean; // INDUSTRIAL/PORT: Cold Ironing i electrificació ferroviària (-30% consum i 0 CO2)
   
@@ -187,6 +187,7 @@ export interface PowerLine {
   isTripped: boolean;         // Thermal circuit breaker tripped (inactive for 5s)
   tripTimer: number;          // Countdown in seconds
   lengthKm: number;           // Real length in kilometers
+  riverCrossings?: number;    // Number of major river crossings (Ebre, Segre, Llobregat, Ter)
   pulsePhase: number;
 }
 
@@ -207,10 +208,12 @@ export interface GameTelemetry {
   totalGenerationMW: number;
   totalDemandMW: number;
   renewablePercentage: number;
+  lowCarbonPercentage?: number; // Renewables + Nuclear (0 g CO2/kWh)
   
-  co2EmissionsAccumulated: number; // kg or g of CO2
+  co2EmissionsAccumulated: number; // kg of CO2
   co2MaxLimit: number;
   co2Intensity: number;       // g CO2 / kWh
+  co2NetRateKgPerSec?: number; // Net CO2 accumulation (+) or absorption (-) rate in kg/s
   
   scoreMWhDelivered: number;
   curtailedEnergyMWh: number;  // Surplus energy lost/dumped due to lack of batteries

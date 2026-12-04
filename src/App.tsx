@@ -3,7 +3,6 @@ import { CoreSim, GAME_LEVELS } from './engine/CoreSim';
 import { Renderer } from './engine/Renderer';
 import { HUD } from './components/HUD';
 import { EducationalTooltip } from './components/EducationalTooltip';
-import { UpgradeModal } from './components/UpgradeModal';
 import { GameOverModal } from './components/GameOverModal';
 import { TutorialModal } from './components/TutorialModal';
 import { LevelUpModal } from './components/LevelUpModal';
@@ -42,7 +41,6 @@ export const App: React.FC = () => {
   const [speed, setSpeed] = useState<number>(1);
   const [isPaused, setIsPaused] = useState<boolean>(true);
   const [isTutorialOpen, setIsTutorialOpen] = useState<boolean>(false);
-  const [isWeeklyUpgradeOpen, setIsWeeklyUpgradeOpen] = useState<boolean>(false);
   const [currentLevel, setCurrentLevel] = useState<number>(1);
   const [levelUpModal, setLevelUpModal] = useState<any>(null);
   const [isModeSelectOpen, setIsModeSelectOpen] = useState<boolean>(true);
@@ -447,18 +445,10 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleApplyUpgrade = (type: UpgradeType) => {
-    if (simRef.current) {
-      simRef.current.applyUpgrade(type);
-      setIsWeeklyUpgradeOpen(false);
-    }
-  };
-
   const handleRestart = () => {
     if (simRef.current) {
       simRef.current.reset();
       setGameOver({ isOver: false, reason: null, stats: {} });
-      setIsWeeklyUpgradeOpen(false);
       setIsPaused(true);
       setCurrentLevel(1);
       setIsModeSelectOpen(true);
@@ -638,13 +628,6 @@ export const App: React.FC = () => {
         onToggleDemandResponse={handleToggleDemandResponse}
         onSetGeneratorThrottle={handleSetGeneratorThrottle}
         onSetHydroMode={handleSetHydroMode}
-      />
-
-      {/* Sunday Weekly Upgrade Modal */}
-      <UpgradeModal
-        isOpen={isWeeklyUpgradeOpen}
-        onSelectUpgrade={handleApplyUpgrade}
-        lang={lang}
       />
 
       {/* Game Over Screen with Physics Explanation */}

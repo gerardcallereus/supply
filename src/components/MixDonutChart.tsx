@@ -4,11 +4,13 @@ import { GenerationBreakdown } from '../types';
 interface MixDonutChartProps {
   breakdown?: GenerationBreakdown;
   totalMW: number;
+  renewablePct?: number;
 }
 
 export const MixDonutChart: React.FC<MixDonutChartProps> = ({
   breakdown,
   totalMW,
+  renewablePct,
 }) => {
   const size = 110;
   const strokeWidth = 18;
@@ -107,7 +109,7 @@ export const MixDonutChart: React.FC<MixDonutChartProps> = ({
           })}
         </svg>
 
-        {/* Text Central clar: si és 0% net, indica 0% Net / Gas C.C. per no confondre */}
+        {/* Text Central rigorós: indica sempre el % Sense CO₂ (Baix en carboni), sense confondre Nuclear amb Renovable */}
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
           <span className={`text-base sm:text-lg font-black leading-none font-mono ${
             cleanPct === 100 ? 'text-emerald-500 dark:text-emerald-400' :
@@ -121,8 +123,13 @@ export const MixDonutChart: React.FC<MixDonutChartProps> = ({
             cleanPct === 0 ? 'text-orange-600 dark:text-orange-400' :
             'text-indigo-600 dark:text-indigo-400'
           }`}>
-            {cleanPct === 100 ? 'Sense CO₂' : cleanPct === 0 ? 'Fòssil (CO₂)' : 'Renovable'}
+            {cleanPct === 0 ? 'Fòssil (CO₂)' : 'Sense CO₂'}
           </span>
+          {nuclearMW > 0 && renewablePct !== undefined && (
+            <span className="text-[9px] font-mono text-emerald-600 dark:text-emerald-400 mt-0.5">
+              ({renewablePct}% Ren.)
+            </span>
+          )}
         </div>
       </div>
 

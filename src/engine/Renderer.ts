@@ -16,7 +16,7 @@ import {
   MAP_BASE_WIDTH, 
   MAP_BASE_HEIGHT 
 } from '../utils/catalunyaGeography';
-import { lerp, linesIntersect } from '../utils/geometry';
+import { lerp, linesIntersect, countLinePolylineIntersections } from '../utils/geometry';
 
 export class Renderer {
   ctx: CanvasRenderingContext2D;
@@ -578,7 +578,13 @@ export class Renderer {
     const dy = interaction.dragCurrentWorldPos.y - startNode.pos.y;
     const pixelDist = Math.sqrt(dx * dx + dy * dy);
     const lengthKm = Math.max(3, Math.round(pixelDist * CONFIG.KM_PER_COORD_UNIT));
-    const layingCost = Math.round(lengthKm * (isMAT ? 0.35 : 0.20) * 10) / 10;
+    let riverCrossings = 0;
+    for (const r of CATALUNYA_RIVERS) {
+      if (countLinePolylineIntersections(startNode.pos, interaction.dragCurrentWorldPos, r.points) > 0) {
+        riverCrossings += 1;
+      }
+    }
+    const layingCost = Math.round((lengthKm * (isMAT ? 0.35 : 0.20) + riverCrossings * 4) * 10) / 10;
 
     ctx.save();
     ctx.strokeStyle = ghostColor;
@@ -596,11 +602,12 @@ export class Renderer {
     if (pixelDist > 15) {
       const midX = (startNode.pos.x + interaction.dragCurrentWorldPos.x) / 2;
       const midY = (startNode.pos.y + interaction.dragCurrentWorldPos.y) / 2 - 12;
+      const riverTag = riverCrossings > 0 ? ` • 🌊x${riverCrossings}` : '';
       const badgeText = isInvalid
         ? errorShort
         : isValidTarget
-          ? `✅ ${lengthKm} km • ${layingCost} k€`
-          : `${lengthKm} km • ${layingCost} k€`;
+          ? `✅ ${lengthKm} km${riverTag} • ${layingCost} k€`
+          : `${lengthKm} km${riverTag} • ${layingCost} k€`;
       ctx.font = 'bold 9.5px monospace';
       const tw = ctx.measureText(badgeText).width + 14;
       ctx.fillStyle = isInvalid ? 'rgba(127, 29, 29, 0.94)' : 'rgba(15, 23, 42, 0.9)';
