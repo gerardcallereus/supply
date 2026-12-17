@@ -7,6 +7,15 @@ import { GameOverModal } from './components/GameOverModal';
 import { TutorialModal } from './components/TutorialModal';
 import { LevelUpModal } from './components/LevelUpModal';
 import { ModeSelectModal } from './components/ModeSelectModal';
+import { TeacherSetupScreen } from './components/TeacherSetupScreen';
+import { TeacherDashboardScreen } from './components/TeacherDashboardScreen';
+import {
+  connectToClassroom,
+  createTeacherRoom,
+  getOrCreateStudentId,
+  StudentConnectionController,
+  TeacherRoomController,
+} from './services/classroomService';
 import { 
   LineVoltage, 
   Language, 
@@ -19,7 +28,9 @@ import {
   ToolMode,
   HydroMode,
   MarketItemType,
-  GameDifficulty
+  GameDifficulty,
+  ClassroomConfig,
+  StudentProgressUpdate,
 } from './types';
 import { dist, distToSegment } from './utils/geometry';
 import { ZoomIn, ZoomOut, Maximize2 } from 'lucide-react';
@@ -34,6 +45,34 @@ export const App: React.FC = () => {
   // Pan state
   const isPanningRef = useRef<boolean>(false);
   const lastPanPosRef = useRef<Point | null>(null);
+
+  // View Mode: normal game vs teacher configurator vs live classroom dashboard
+  const [viewMode, setViewMode] = useState<'GAME' | 'TEACHER_SETUP' | 'TEACHER_DASHBOARD'>('GAME');
+
+  // Teacher WebRTC Room State
+  const teacherRoomRef = useRef<TeacherRoomController | null>(null);
+  const [teacherConfig, setTeacherConfig] = useState<ClassroomConfig | null>(null);
+  const [teacherStudents, setTeacherStudents] = useState<Record<string, StudentProgressUpdate>>({});
+  const [isCreatingRoom, setIsCreatingRoom] = useState<boolean>(false);
+  const [teacherError, setTeacherError] = useState<string | null>(null);
+
+  // Student WebRTC Classroom State
+  const studentClientRef = useRef<StudentConnectionController | null>(null);
+  const activeClassroomRef = useRef<{
+    config: ClassroomConfig;
+    playerName: string;
+    studentId: string;
+  } | null>(null);
+  const [classroomInfo, setClassroomInfo] = useState<{
+    roomCode: string;
+    playerName: string;
+    connected: boolean;
+    targetLevel: number;
+    allowSpeed4x: boolean;
+    enableInternationalMarket: boolean;
+  } | null>(null);
+  const [isJoiningClassroom, setIsJoiningClassroom] = useState<boolean>(false);
+  const [joinClassroomError, setJoinClassroomError] = useState<string | null>(null);
 
   // React state for UI triggers
   const [lang, setLang] = useState<Language>('ca');
@@ -76,14 +115,30 @@ export const App: React.FC = () => {
     selectedLineId: null,
   });
 
-  // Initialize simulation and renderer
+  // Cleanup any WebRTC peers on unmount
   useEffect(() => {
-    if (!canvasRef.current) return;
+    return () => {
+      teacherRoomRef.current?.destroy();
+      studentClientRef.current?.destroy();
+    };
+  }, []);
+
+  // Initialize simulation and renderer when in GAME view
+  useEffect(() => {
+    if (viewMode !== 'GAME' || !canvasRef.current) return;
 
     const sim = new CoreSim();
     const renderer = new Renderer(canvasRef.current);
     simRef.current = sim;
     rendererRef.current = renderer;
+
+    // If re-entering GAME view with an active student classroom config, re-apply it
+    if (activeClassroomRef.current) {
+      sim.applyClassroomConfig(activeClassroomRef.current.config);
+      renderer.camera.targetX = sim.targetCamera.targetX;
+      renderer.camera.targetY = sim.targetCamera.targetY;
+      renderer.camera.zoom = sim.targetCamera.zoom;
+    }
 
     const handleResize = () => {
       renderer.resize();
@@ -127,6 +182,10 @@ export const App: React.FC = () => {
 
     lastTimeRef.current = performance.now();
     let uiSyncTimer = 0.2; // Sync immediately on first frame
+    let classroomSyncTimer = 1.5;
+    let lastReportedMissions = -1;
+    let lastReportedLevel = -1;
+    let lastReportedOver = false;
 
     // 60 FPS Game Loop (Canvas renders at 60 FPS; React HUD syncs at ~10 Hz to save CPU/battery)
     const loop = (now: number) => {
@@ -135,6 +194,29 @@ export const App: React.FC = () => {
 
       sim.update(dt);
       renderer.render(sim, interactionRef.current, dt);
+
+      // Live WebRTC telemetry broadcast to Teacher Dashboard (~1.5s or immediately on milestone)
+      if (studentClientRef.current && activeClassroomRef.current) {
+        classroomSyncTimer += dt;
+        const completedNow = (sim.telemetry.missions || []).filter(m => m.completed).length;
+        const milestoneChanged =
+          completedNow !== lastReportedMissions ||
+          sim.currentLevel !== lastReportedLevel ||
+          sim.gameOver.isOver !== lastReportedOver;
+
+        if (classroomSyncTimer >= 1.5 || milestoneChanged) {
+          classroomSyncTimer = 0;
+          lastReportedMissions = completedNow;
+          lastReportedLevel = sim.currentLevel;
+          lastReportedOver = sim.gameOver.isOver;
+
+          const snap = sim.getStudentProgressSnapshot(
+            activeClassroomRef.current.studentId,
+            activeClassroomRef.current.playerName
+          );
+          studentClientRef.current.sendProgress(snap);
+        }
+      }
 
       uiSyncTimer += dt;
       if (uiSyncTimer >= 0.10 || sim.levelUpModal?.show || sim.gameOver.isOver) {
@@ -167,7 +249,7 @@ export const App: React.FC = () => {
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, []);
+  }, [viewMode]);
 
   useEffect(() => {
     if (selectedTool === 'MAT' || selectedTool === 'DISTRIBUTION') {
@@ -438,6 +520,9 @@ export const App: React.FC = () => {
 
   const handleSetSpeed = (s: number) => {
     if (simRef.current) {
+      if (s === 4 && classroomInfo && !classroomInfo.allowSpeed4x) {
+        return;
+      }
       simRef.current.speedMultiplier = s;
       simRef.current.isPaused = false;
       setSpeed(s);
@@ -447,23 +532,170 @@ export const App: React.FC = () => {
 
   const handleRestart = () => {
     if (simRef.current) {
-      simRef.current.reset();
-      setGameOver({ isOver: false, reason: null, stats: {} });
-      setIsPaused(true);
-      setCurrentLevel(1);
-      setIsModeSelectOpen(true);
-      handleResetZoom();
+      if (activeClassroomRef.current) {
+        // Stay inside the teacher's classroom session with the exact same rules & shared seed!
+        simRef.current.applyClassroomConfig(activeClassroomRef.current.config);
+        simRef.current.recordAction("🔄 Nova temptativa iniciada a l'aula");
+        setGameOver({ isOver: false, reason: null, stats: {} });
+        setIsPaused(true);
+        setSpeed(1);
+        setCurrentLevel(simRef.current.currentLevel);
+        handleResetZoom();
+        if (studentClientRef.current) {
+          studentClientRef.current.sendProgress(
+            simRef.current.getStudentProgressSnapshot(
+              activeClassroomRef.current.studentId,
+              activeClassroomRef.current.playerName
+            )
+          );
+        }
+      } else {
+        simRef.current.isClassroomSession = false;
+        simRef.current.reset();
+        setGameOver({ isOver: false, reason: null, stats: {} });
+        setIsPaused(true);
+        setSpeed(1);
+        setCurrentLevel(1);
+        setIsModeSelectOpen(true);
+        handleResetZoom();
+      }
     }
   };
 
   const handleSelectMode = (mode: GameDifficulty) => {
     if (simRef.current) {
+      simRef.current.isClassroomSession = false;
+      simRef.current.reset();
       simRef.current.setDifficulty(mode);
       simRef.current.isPaused = true;
       setTelemetry({ ...simRef.current.telemetry });
+      setNodes([...simRef.current.nodes]);
+      setLines([...simRef.current.lines]);
+      setInventory({ ...simRef.current.inventory });
     }
     setIsPaused(true);
+    setJoinClassroomError(null);
     setIsModeSelectOpen(false);
+  };
+
+  const handleCreateTeacherRoom = (config: ClassroomConfig) => {
+    teacherRoomRef.current?.destroy();
+    setIsCreatingRoom(true);
+    setTeacherError(null);
+    setTeacherStudents({});
+
+    teacherRoomRef.current = createTeacherRoom(config, {
+      onReady: () => {
+        setIsCreatingRoom(false);
+        setTeacherConfig(config);
+        setViewMode('TEACHER_DASHBOARD');
+      },
+      onError: (errMsg) => {
+        setIsCreatingRoom(false);
+        setTeacherError(errMsg);
+      },
+      onStudentUpdate: (student) => {
+        setTeacherStudents((prev) => ({
+          ...prev,
+          [student.studentId]: student,
+        }));
+      },
+      onStudentDisconnected: (studentId) => {
+        setTeacherStudents((prev) => {
+          if (!prev[studentId]) return prev;
+          return {
+            ...prev,
+            [studentId]: { ...prev[studentId], connected: false },
+          };
+        });
+      },
+    });
+  };
+
+  const handleCloseTeacherRoom = () => {
+    teacherRoomRef.current?.destroy();
+    teacherRoomRef.current = null;
+    setTeacherConfig(null);
+    setTeacherStudents({});
+    setViewMode('GAME');
+    setIsModeSelectOpen(true);
+  };
+
+  const handleJoinClassroom = (playerName: string, roomCode: string) => {
+    studentClientRef.current?.destroy();
+    setIsJoiningClassroom(true);
+    setJoinClassroomError(null);
+
+    const studentId = getOrCreateStudentId();
+
+    const client = connectToClassroom(roomCode, studentId, playerName, {
+      onConfigReceived: (cfg) => {
+        activeClassroomRef.current = {
+          config: cfg,
+          playerName,
+          studentId,
+        };
+        setClassroomInfo({
+          roomCode: cfg.roomCode,
+          playerName,
+          connected: true,
+          targetLevel: cfg.customRules.targetLevel || 5,
+          allowSpeed4x: cfg.customRules.allowSpeed4x !== false,
+          enableInternationalMarket: cfg.customRules.enableInternationalMarket !== false,
+        });
+        setIsJoiningClassroom(false);
+        setJoinClassroomError(null);
+
+        if (simRef.current) {
+          simRef.current.applyClassroomConfig(cfg);
+          setCurrentLevel(simRef.current.currentLevel);
+          setNodes([...simRef.current.nodes]);
+          setLines([...simRef.current.lines]);
+          setInventory({ ...simRef.current.inventory });
+          setTelemetry({ ...simRef.current.telemetry });
+          setIsPaused(true);
+          setSpeed(1);
+          setGameOver({ isOver: false, reason: null, stats: {} });
+
+          if (rendererRef.current) {
+            rendererRef.current.camera.targetX = simRef.current.targetCamera.targetX;
+            rendererRef.current.camera.targetY = simRef.current.targetCamera.targetY;
+            rendererRef.current.camera.zoom = simRef.current.targetCamera.zoom;
+          }
+
+          client.sendProgress(simRef.current.getStudentProgressSnapshot(studentId, playerName));
+        }
+
+        setIsModeSelectOpen(false);
+      },
+      onConnectionChange: (connected) => {
+        setClassroomInfo((prev) => (prev ? { ...prev, connected } : prev));
+      },
+      onError: (msg) => {
+        setIsJoiningClassroom(false);
+        setJoinClassroomError(msg);
+      },
+    });
+
+    studentClientRef.current = client;
+  };
+
+  const handleLeaveClassroom = () => {
+    if (!window.confirm("Vols sortir de la sala d'aula i tornar al menú inicial?")) return;
+    studentClientRef.current?.destroy();
+    studentClientRef.current = null;
+    activeClassroomRef.current = null;
+    setClassroomInfo(null);
+    if (simRef.current) {
+      simRef.current.isClassroomSession = false;
+      simRef.current.reset();
+      setCurrentLevel(1);
+      setGameOver({ isOver: false, reason: null, stats: {} });
+      setIsPaused(true);
+      setSpeed(1);
+      handleResetZoom();
+    }
+    setIsModeSelectOpen(true);
   };
 
   const handleSetGeneratorThrottle = (nodeId: string, throttle: number) => {
@@ -504,6 +736,31 @@ export const App: React.FC = () => {
     }
   };
 
+  if (viewMode === 'TEACHER_SETUP') {
+    return (
+      <TeacherSetupScreen
+        onBack={() => {
+          setTeacherError(null);
+          setViewMode('GAME');
+          setIsModeSelectOpen(true);
+        }}
+        onCreateRoom={handleCreateTeacherRoom}
+        isCreating={isCreatingRoom}
+        errorMsg={teacherError}
+      />
+    );
+  }
+
+  if (viewMode === 'TEACHER_DASHBOARD' && teacherConfig) {
+    return (
+      <TeacherDashboardScreen
+        config={teacherConfig}
+        students={teacherStudents}
+        onCloseRoom={handleCloseTeacherRoom}
+      />
+    );
+  }
+
   return (
     <div 
       className="relative w-screen h-screen overflow-hidden select-none bg-[#F5F2EB] dark:bg-[#12161F]"
@@ -541,6 +798,10 @@ export const App: React.FC = () => {
           onTogglePause={handleTogglePause}
           onOpenTutorial={() => setIsTutorialOpen(true)}
           isFranceConnected={simRef.current ? simRef.current.isFranceInterconnConnected() : false}
+          classroomInfo={classroomInfo}
+          onLeaveClassroom={handleLeaveClassroom}
+          allowSpeed4x={classroomInfo ? classroomInfo.allowSpeed4x : true}
+          enableInternationalMarket={classroomInfo ? classroomInfo.enableInternationalMarket : true}
         />
       )}
 
@@ -660,6 +921,13 @@ export const App: React.FC = () => {
       <ModeSelectModal
         isOpen={isModeSelectOpen}
         onSelectMode={handleSelectMode}
+        onJoinClassroom={handleJoinClassroom}
+        onOpenTeacherSetup={() => {
+          setTeacherError(null);
+          setViewMode('TEACHER_SETUP');
+        }}
+        isJoiningClassroom={isJoiningClassroom}
+        joinError={joinClassroomError}
       />
     </div>
   );

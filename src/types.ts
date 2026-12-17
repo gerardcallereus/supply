@@ -308,3 +308,114 @@ export interface InteractionState {
   selectedNodeId?: string | null;
   selectedLineId: string | null;
 }
+
+// ============================================================================
+// WEBRTC CLASSROOM MODE (TEACHER + 100 STUDENTS + SHARED DETERMINISTIC SEED)
+// ============================================================================
+
+export type ClassroomPresetId = 'AULA_GUIAT' | 'OPERADOR_ESTANDARD' | 'CRISI_EXTREMA';
+
+export interface SupplyCustomRules {
+  // 1. Economia i Recursos Inicials
+  initialBudgetEuros: number;         // k€ inicials (ex: 150)
+  startingMatKm: number;              // km inicials MAT 400 kV (ex: 120)
+  startingDistKm: number;             // km inicials Distribució 25 kV (ex: 100)
+  startingBatteries: number;          // Mòduls BESS inicials gratuïts (ex: 2)
+  tariffRevenueMultiplier: number;    // Multiplicador d'ingressos per MWh entregat (0.5 - 2.0)
+  upgradeCostMultiplier: number;      // Multiplicador de cost de millores i cables (0.5 - 1.5)
+
+  // 2. Xarxa, Demanda i Nivells
+  startLevel: number;                 // Nivell d'inici (1 - 5)
+  targetLevel: number;                // Nivell final objectiu de la sessió (1 - 5)
+  demandMultiplier: number;           // Multiplicador global de demanda (0.6 - 1.5)
+  jouleLossMultiplier: number;        // Intensitat de pèrdues per Efecte Joule (0.0 - 2.0)
+  secondsPerDay: number;              // Durada d'un dia de simulació en segons (25 - 90)
+  allowSpeed4x: boolean;              // Permetre velocitat Turbo 4x
+
+  // 3. Clima, Avaries i Medi Ambient
+  co2LimitMultiplier: number;         // Multiplicador del límit de CO2 (0.5 - 2.5)
+  solarOutputMultiplier: number;      // Rendiment solar FV (0.6 - 1.5)
+  windOutputMultiplier: number;       // Rendiment eòlic (0.6 - 1.5)
+  enableClimateEvents: boolean;       // Onades de calor, Calmes eòliques, Tramuntana
+  enableNuclearOutages: boolean;      // Aturades programades de recàrrega nuclear
+  eventFrequencyMultiplier: number;   // Freqüència d'esdeveniments (0.5 - 2.0)
+
+  // 4. Perfil de Simulació i Mercat
+  simulationProfile: GameDifficulty;  // 'AULA' (proteccions automàtiques) o 'OPERADOR' (física estricta)
+  overloadGraceMultiplier: number;    // Temps de marge als consumidors abans d'incidència (0.5 - 2.0)
+  enableInternationalMarket: boolean; // Permetre comerç MAT amb França
+}
+
+export interface ClassroomConfig {
+  roomCode: string;
+  teacherName: string;
+  seed: string;
+  presetId: ClassroomPresetId;
+  customRules: SupplyCustomRules;
+  createdAt: number;
+}
+
+export interface StudentMissionSnapshot {
+  id: string;
+  level: number;
+  title: string;
+  completed: boolean;
+  progressText: string;
+}
+
+export interface StudentActionLog {
+  level: number;
+  day: number;
+  summary: string;
+  timestamp: number;
+}
+
+export type StudentGameStatus = 'PLAYING' | 'PAUSED' | 'WON' | 'LOST';
+
+export interface StudentProgressUpdate {
+  studentId: string;
+  playerName: string;
+  connected?: boolean;
+  updatedAt: number;
+
+  // Estat de la partida
+  gameStatus: StudentGameStatus;
+  lossReason?: GameOverReason | null;
+
+  // Progrés per Nivells i Objectius
+  currentLevel: number;
+  startLevel: number;
+  targetLevel: number;
+  levelsCompleted: number;
+  currentLevelMissionsCompleted: number;
+  currentLevelMissionsTotal: number;
+  totalMissionsCompleted: number;
+  totalTargetMissions: number;
+  missionsByLevel: Record<number, { completed: number; total: number }>;
+  missionsDetail: StudentMissionSnapshot[];
+
+  // Telemetria Elèctrica i Ambiental
+  dayCount: number;
+  dayTimeHours: number;
+  gridFrequency: number;
+  totalGenerationMW: number;
+  totalDemandMW: number;
+  renewablePercentage: number;
+  lowCarbonPercentage: number;
+  co2EmissionsTons: number;
+  co2Pct: number;
+  budgetEuros: number;
+  scoreMWhDelivered: number;
+  curtailedEnergyMWh: number;
+
+  // Infraestructura desplegada
+  linesCount: number;
+  batteriesInstalled: number;
+  upgradesInstalledCount: number;
+  incidentsCount: number;
+
+  // Avaluació i registre d'activitat
+  currentScore: number; // Nota orientativa 0.0 - 10.0
+  lastActionSummary: string;
+  actionsHistory: StudentActionLog[];
+}

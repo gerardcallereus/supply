@@ -41,6 +41,15 @@ interface HUDProps {
   onToggleDemandResponse: (nodeId: string) => void;
   onSetDifficulty: (diff: any) => void;
   isFranceConnected?: boolean;
+  classroomInfo?: {
+    roomCode: string;
+    playerName: string;
+    connected: boolean;
+    targetLevel: number;
+  } | null;
+  onLeaveClassroom?: () => void;
+  allowSpeed4x?: boolean;
+  enableInternationalMarket?: boolean;
 }
 
 export const HUD: React.FC<HUDProps> = ({
@@ -61,6 +70,10 @@ export const HUD: React.FC<HUDProps> = ({
   onBuyMarketItem,
   onToggleDemandResponse,
   isFranceConnected = false,
+  classroomInfo = null,
+  onLeaveClassroom,
+  allowSpeed4x = true,
+  enableInternationalMarket = true,
 }) => {
   const t = I18N_TEXTS.ca;
 
@@ -117,7 +130,7 @@ export const HUD: React.FC<HUDProps> = ({
                   Supply
                 </h1>
                 <span className="text-xs text-amber-600 dark:text-amber-400 font-bold font-mono px-2 py-0.5 bg-amber-500/15 rounded-md border border-amber-500/20">
-                  Nivell {currentLevel}
+                  Nivell {currentLevel}{classroomInfo ? `/${classroomInfo.targetLevel}` : ''}
                 </span>
               </div>
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300 mt-1">
@@ -126,6 +139,32 @@ export const HUD: React.FC<HUDProps> = ({
               </div>
             </div>
           </div>
+
+          {classroomInfo && (
+            <div
+              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-bold bg-teal-500/15 text-teal-800 dark:text-teal-300 border border-teal-500/35"
+              title={`Connectat en temps real a l'aula ${classroomInfo.roomCode} com a ${classroomInfo.playerName}`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  classroomInfo.connected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                }`}
+              />
+              <span className="font-mono">{classroomInfo.roomCode}</span>
+              <span className="text-slate-400">·</span>
+              <span className="max-w-[100px] truncate">{classroomInfo.playerName}</span>
+              {onLeaveClassroom && (
+                <button
+                  type="button"
+                  onClick={onLeaveClassroom}
+                  className="ml-1 text-[10px] px-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-600 cursor-pointer"
+                  title="Sortir de la sala d'aula"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="h-7 w-px bg-slate-200 dark:bg-slate-800 hidden sm:block mx-1" />
 
@@ -172,15 +211,17 @@ export const HUD: React.FC<HUDProps> = ({
             >
               2x
             </button>
-            <button
-              onClick={() => onSetSpeed(4)}
-              className={`px-2 py-0.5 rounded-lg text-xs font-bold transition-colors ${
-                !isPaused && speed === 4 ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-              }`}
-              title="Velocitat turbo (4x)"
-            >
-              4x
-            </button>
+            {allowSpeed4x && (
+              <button
+                onClick={() => onSetSpeed(4)}
+                className={`px-2 py-0.5 rounded-lg text-xs font-bold transition-colors ${
+                  !isPaused && speed === 4 ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+                title="Velocitat turbo (4x)"
+              >
+                4x
+              </button>
+            )}
           </div>
 
           <button
@@ -486,7 +527,14 @@ export const HUD: React.FC<HUDProps> = ({
             </span>
           </div>
 
-          {isFranceConnected ? (
+          {!enableInternationalMarket ? (
+            <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 flex items-start gap-2.5 leading-relaxed">
+              <Lock className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+              <span>
+                <strong>Comerç Desactivat pel Docent:</strong> En aquesta sessió d'aula s'ha de cobrir la demanda amb generació autòctona de Catalunya.
+              </span>
+            </div>
+          ) : isFranceConnected ? (
             <div className="space-y-2 mt-2">
               <div className="grid grid-cols-2 gap-2">
                 <button

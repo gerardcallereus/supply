@@ -21,9 +21,17 @@ import {
   MarketItemType,
   GameDifficulty,
   GameOverReason,
-  NodeUpgradeType
+  NodeUpgradeType,
+  ClassroomConfig,
+  ClassroomPresetId,
+  SupplyCustomRules,
+  StudentActionLog,
+  StudentGameStatus,
+  StudentMissionSnapshot,
+  StudentProgressUpdate
 } from '../types';
 import { CONFIG } from '../constants';
+import { createSeededRng } from '../utils/seededRandom';
 import { 
   ALL_GRID_NODES, 
   CATALUNYA_RIVERS 
@@ -135,6 +143,85 @@ export const GAME_LEVELS: LevelInfo[] = [
   }
 ];
 
+export const DEFAULT_CUSTOM_RULES: SupplyCustomRules = {
+  initialBudgetEuros: 150,
+  startingMatKm: CONFIG.STARTING_MAT_KM,
+  startingDistKm: CONFIG.STARTING_DIST_KM,
+  startingBatteries: CONFIG.STARTING_BATTERIES,
+  tariffRevenueMultiplier: 1.0,
+  upgradeCostMultiplier: 1.0,
+
+  startLevel: 1,
+  targetLevel: 5,
+  demandMultiplier: 1.0,
+  jouleLossMultiplier: 1.0,
+  secondsPerDay: CONFIG.SECONDS_PER_DAY,
+  allowSpeed4x: true,
+
+  co2LimitMultiplier: 1.0,
+  solarOutputMultiplier: 1.0,
+  windOutputMultiplier: 1.0,
+  enableClimateEvents: true,
+  enableNuclearOutages: true,
+  eventFrequencyMultiplier: 1.0,
+
+  simulationProfile: 'AULA',
+  overloadGraceMultiplier: 1.0,
+  enableInternationalMarket: true,
+};
+
+export const CLASSROOM_PRESETS: Record<
+  ClassroomPresetId,
+  { title: string; subtitle: string; badge: string; rules: SupplyCustomRules }
+> = {
+  AULA_GUIAT: {
+    title: 'Mode Aula Guiat · ESO',
+    subtitle: 'Proteccions automàtiques, pressupost generós i marge ampli per aprendre sense frustració.',
+    badge: 'Recomanat ESO',
+    rules: {
+      ...DEFAULT_CUSTOM_RULES,
+      initialBudgetEuros: 200,
+      startingMatKm: 150,
+      startingDistKm: 130,
+      startingBatteries: 3,
+      tariffRevenueMultiplier: 1.15,
+      upgradeCostMultiplier: 0.9,
+      demandMultiplier: 0.9,
+      secondsPerDay: 50,
+      co2LimitMultiplier: 1.3,
+      simulationProfile: 'AULA',
+      overloadGraceMultiplier: 1.25,
+    },
+  },
+  OPERADOR_ESTANDARD: {
+    title: 'Operador Estàndard · Batxillerat / FP',
+    subtitle: 'Física realista dels 50 Hz, talls reals per apagada i gestió estricta del mix i pressupost.',
+    badge: 'Estàndard REE',
+    rules: {
+      ...DEFAULT_CUSTOM_RULES,
+      simulationProfile: 'OPERADOR',
+    },
+  },
+  CRISI_EXTREMA: {
+    title: 'Crisi Energètica i Climàtica · Avançat',
+    subtitle: 'Demanda tensa (+20%), pressupost ajustat, límits de CO₂ estrictes i temporals freqüents.',
+    badge: 'Repte Extrem',
+    rules: {
+      ...DEFAULT_CUSTOM_RULES,
+      initialBudgetEuros: 130,
+      startingBatteries: 1,
+      upgradeCostMultiplier: 1.15,
+      demandMultiplier: 1.2,
+      jouleLossMultiplier: 1.3,
+      secondsPerDay: 40,
+      co2LimitMultiplier: 0.75,
+      eventFrequencyMultiplier: 1.5,
+      simulationProfile: 'OPERADOR',
+      overloadGraceMultiplier: 0.85,
+    },
+  },
+};
+
 export class CoreSim {
   nodes: GridNode[] = [];
   lines: PowerLine[] = [];
@@ -209,6 +296,18 @@ export class CoreSim {
   isPaused: boolean = true;
   speedMultiplier: number = 1.0;
   isWeeklyUpgradePending: boolean = false;
+
+  // Classroom & Deterministic Seed state
+  seed: string = 'SOLO';
+  isClassroomSession: boolean = false;
+  customRules: SupplyCustomRules = { ...DEFAULT_CUSTOM_RULES, simulationProfile: 'OPERADOR' };
+  actionsHistory: StudentActionLog[] = [];
+  lastActionSummary: string = 'En fase de disseny inicial';
+  incidentsCount: number = 0;
+
+  private weatherRng: () => number = Math.random;
+  private eventsRng: () => number = Math.random;
+  private jouleRng: () => number = Math.random;
   
   private packetIdCounter = 0;
   private sparkIdCounter = 0;
@@ -231,17 +330,75 @@ export class CoreSim {
     this.reset();
   }
 
-  reset() {
-    this.currentLevel = 1;
+  applyClassroomConfig(config: ClassroomConfig) {
+    this.isClassroomSession = true;
+    this.seed = config.seed || 'AULA-SEED';
+    const startLvl = Math.max(1, Math.min(5, Math.round(config.customRules.startLevel || 1)));
+    const targetLvl = Math.max(startLvl, Math.min(5, Math.round(config.customRules.targetLevel || 5)));
+    this.customRules = {
+      ...DEFAULT_CUSTOM_RULES,
+      ...config.customRules,
+      startLevel: startLvl,
+      targetLevel: targetLvl,
+    };
+    this.reset(true);
+    this.recordAction(`🎓 Connectat a l'aula ${config.roomCode} (Nivell ${startLvl} → ${targetLvl})`);
+  }
+
+  private initRngStreams() {
+    if (this.isClassroomSession && this.seed && this.seed !== 'SOLO') {
+      this.weatherRng = createSeededRng(`${this.seed}:weather`);
+      this.eventsRng = createSeededRng(`${this.seed}:events`);
+      this.jouleRng = createSeededRng(`${this.seed}:joule`);
+    } else {
+      this.weatherRng = Math.random;
+      this.eventsRng = Math.random;
+      this.jouleRng = Math.random;
+    }
+  }
+
+  recordAction(summary: string) {
+    this.lastActionSummary = summary;
+    this.actionsHistory.push({
+      level: this.currentLevel,
+      day: this.telemetry?.dayCount || 1,
+      summary,
+      timestamp: Date.now(),
+    });
+    if (this.actionsHistory.length > 100) {
+      this.actionsHistory = this.actionsHistory.slice(-100);
+    }
+  }
+
+  reset(keepClassroomRules: boolean = false) {
+    if (!keepClassroomRules && !this.isClassroomSession) {
+      this.customRules = { ...DEFAULT_CUSTOM_RULES, simulationProfile: 'OPERADOR' };
+      this.seed = 'SOLO';
+    }
+    this.initRngStreams();
+
+    const startLvl = Math.max(1, Math.min(5, this.customRules.startLevel || 1));
+    const startLevelInfo = GAME_LEVELS.find(l => l.level === startLvl) || GAME_LEVELS[0];
+
+    this.currentLevel = startLvl;
     this.isPaused = true;
-    this.targetCamera = { ...GAME_LEVELS[0].camera };
+    this.targetCamera = { ...startLevelInfo.camera };
     this.levelUpModal = null;
     this.notificationMessage = null;
+    this.actionsHistory = [];
+    this.lastActionSummary = 'En fase de disseny inicial';
+    this.incidentsCount = 0;
 
-    // Filter nodes for Level 1 only
-    const l1Ids = GAME_LEVELS[0].nodeIds;
+    // Unlock all nodes up to startLevel
+    const unlockedIds = new Set<string>();
+    for (const lvl of GAME_LEVELS) {
+      if (lvl.level <= startLvl) {
+        for (const id of lvl.nodeIds) unlockedIds.add(id);
+      }
+    }
+
     this.nodes = JSON.parse(JSON.stringify(ALL_GRID_NODES)).filter(
-      (n: GridNode) => l1Ids.includes(n.id)
+      (n: GridNode) => unlockedIds.has(n.id)
     );
 
     // Initial state: Start all power plants at 0 output so the player starts from a clean slate
@@ -256,6 +413,8 @@ export class CoreSim {
       } else if (n.type === 'CONSUMER') {
         n.demandSlots = 0;
         n.currentPower = 0;
+        n.maxOverloadTime = Math.round(n.maxOverloadTime * this.customRules.overloadGraceMultiplier);
+        n.overloadTimer = n.maxOverloadTime;
       }
     }
 
@@ -266,12 +425,35 @@ export class CoreSim {
     this.sparkIdCounter = 0;
     this.lineIdCounter = 0;
     this.weatherTimer = 0;
-    this.eventCooldownTimer = 30;
+    this.eventCooldownTimer = Math.round(30 / Math.max(0.25, this.customRules.eventFrequencyMultiplier));
+    this.maintenanceCooldownTimer = Math.round(45 / Math.max(0.25, this.customRules.eventFrequencyMultiplier));
+    this.stableFreqTimer = 0;
+    this.internationalTradesCount = 0;
     this.nodeSpawnTimers.clear();
     this.lastDayRecorded = 1;
     this.renewableSamples = [];
     this.initMissions();
-    
+
+    // Mark missions below startLevel as pre-cleared so progression starts cleanly at startLevel
+    for (const m of this.allMissions) {
+      if (m.level < startLvl) {
+        m.completed = true;
+        m.progressText = 'Nivell previ';
+      }
+    }
+
+    // Cumulative expansion resources if teacher starts session at Level > 1
+    let extraMatKm = 0;
+    let extraDistKm = 0;
+    let extraBatteries = 0;
+    let baseCo2Limit = CONFIG.INITIAL_CO2_LIMIT_KG;
+    for (let lv = 2; lv <= startLvl; lv++) {
+      extraMatKm += lv === 2 ? 160 : lv === 3 ? 180 : lv === 4 ? 200 : 220;
+      extraDistKm += lv === 2 ? 110 : lv === 3 ? 130 : lv === 4 ? 140 : 160;
+      extraBatteries += 1;
+      baseCo2Limit += lv === 2 ? 18000 : lv === 3 ? 24000 : lv === 4 ? 30000 : 35000;
+    }
+
     // Start paused in design/planning phase to let player wire up the network first
     this.isPaused = true;
 
@@ -293,12 +475,12 @@ export class CoreSim {
       renewablePercentage: 0,
       lowCarbonPercentage: 0,
       co2EmissionsAccumulated: 0,
-      co2MaxLimit: CONFIG.INITIAL_CO2_LIMIT_KG,
+      co2MaxLimit: Math.round(baseCo2Limit * this.customRules.co2LimitMultiplier),
       co2Intensity: 45,
       co2NetRateKgPerSec: 0,
       scoreMWhDelivered: 0,
       curtailedEnergyMWh: 0,
-      budgetEuros: 150,
+      budgetEuros: this.customRules.initialBudgetEuros + (startLvl - 1) * 75,
       netCashflowPerSec: 0,
       etsPenaltyEuros: 0,
       marketPriceEurMWh: 65,
@@ -308,17 +490,17 @@ export class CoreSim {
       blackoutRiskNodeId: null,
       co2AlertLevel: 'OPTIMAL',
       activeEvent: null,
-      missions: this.allMissions.filter(m => m.level === 1),
-      difficulty: 'OPERADOR',
+      missions: this.allMissions.filter(m => m.level === startLvl),
+      difficulty: this.customRules.simulationProfile,
       lastNotification: null,
     };
     
     this.inventory = {
-      matKmTotal: CONFIG.STARTING_MAT_KM,
+      matKmTotal: this.customRules.startingMatKm + extraMatKm,
       matKmUsed: 0,
-      distKmTotal: CONFIG.STARTING_DIST_KM,
+      distKmTotal: this.customRules.startingDistKm + extraDistKm,
       distKmUsed: 0,
-      batteriesTotal: CONFIG.STARTING_BATTERIES,
+      batteriesTotal: this.customRules.startingBatteries + extraBatteries,
       batteriesUsed: 0,
       reinforcedLinesTotal: 0,
       smartMeteringTotal: 0,
@@ -427,7 +609,8 @@ export class CoreSim {
     }
 
     // 1. Advance Day/Night Clock
-    const hoursPerSec = 24 / CONFIG.SECONDS_PER_DAY;
+    const secsPerDay = Math.max(15, this.customRules.secondsPerDay || CONFIG.SECONDS_PER_DAY);
+    const hoursPerSec = 24 / secsPerDay;
     this.telemetry.dayTimeHours += effectiveDt * hoursPerSec;
     
     if (this.telemetry.dayTimeHours >= 24) {
@@ -492,12 +675,19 @@ export class CoreSim {
     const currentMissions = this.allMissions.filter(m => m.level === this.currentLevel);
     const allMissionsCompleted = currentMissions.length > 0 && currentMissions.every(m => m.completed);
     const hasBuiltLines = this.lines.length >= 2;
+    const maxTargetLevel = Math.max(this.customRules.startLevel, Math.min(5, this.customRules.targetLevel || 5));
 
     if (allMissionsCompleted && hasBuiltLines) {
+      if (this.currentLevel >= maxTargetLevel) {
+        if (!this.gameOver.isOver) {
+          this.triggerVictory();
+        }
+        return;
+      }
       const nextLevel = GAME_LEVELS.find(lvl => lvl.level === this.currentLevel + 1);
       if (nextLevel) {
         this.advanceToLevel(nextLevel);
-      } else if (this.currentLevel === 5 && !this.gameOver.isOver) {
+      } else if (!this.gameOver.isOver) {
         this.triggerVictory();
       }
     }
@@ -522,14 +712,16 @@ export class CoreSim {
       }
     };
     this.isPaused = true;
-    this.notify("🏆 VICTÒRIA! Catalunya ha assolit la neutralitat climàtica i la sobirania energètica 2030!", false);
+    this.recordAction(`🏅 Victòria assolida al Nivell ${this.currentLevel}!`);
+    this.notify("🏆 VICTÒRIA! Catalunya ha assolit la neutralitat climàtica i els objectius de la sessió!", false);
   }
 
   private advanceToLevel(lvl: LevelInfo) {
     this.currentLevel = lvl.level;
     this.targetCamera = { ...lvl.camera };
     this.telemetry.activeEvent = null;
-    this.eventCooldownTimer = 25;
+    this.eventCooldownTimer = Math.round(25 / Math.max(0.25, this.customRules.eventFrequencyMultiplier));
+    this.recordAction(`🚀 Superat al Nivell ${lvl.level}: ${lvl.name.replace(/^Nivell \d+:\s*/, '')}`);
 
     // Grant calibrated expansion bonuses so cable distance matters
     const matBonus = lvl.level === 2 ? 160 : lvl.level === 3 ? 180 : lvl.level === 4 ? 200 : 220;
@@ -537,7 +729,8 @@ export class CoreSim {
     this.inventory.matKmTotal += matBonus;
     this.inventory.distKmTotal += distBonus;
     this.inventory.batteriesTotal += 1;
-    this.telemetry.co2MaxLimit += lvl.level === 2 ? 18000 : lvl.level === 3 ? 24000 : lvl.level === 4 ? 30000 : 35000;
+    const rawCo2Bonus = lvl.level === 2 ? 18000 : lvl.level === 3 ? 24000 : lvl.level === 4 ? 30000 : 35000;
+    this.telemetry.co2MaxLimit += Math.round(rawCo2Bonus * this.customRules.co2LimitMultiplier);
 
     // Add new nodes for this level
     const existingIds = new Set(this.nodes.map(n => n.id));
@@ -549,6 +742,7 @@ export class CoreSim {
           // Start newly unlocked consumers with 0 demand slots to give player plenty of time
           cloned.demandSlots = 0;
           cloned.currentPower = 0;
+          cloned.maxOverloadTime = Math.round(cloned.maxOverloadTime * this.customRules.overloadGraceMultiplier);
           cloned.overloadTimer = cloned.maxOverloadTime;
           cloned.isCriticalAlarm = false;
           if (cloned.type === 'GENERATOR') {
@@ -598,7 +792,7 @@ export class CoreSim {
       this.weather.windSpeed = Math.min(98, this.weather.windSpeed * 0.85 + 92 * 0.15);
     } else if (this.weatherTimer > 3.5) {
       this.weatherTimer = 0;
-      const targetWind = 18 + Math.random() * 62;
+      const targetWind = 18 + this.weatherRng() * 62;
       this.weather.windSpeed = this.weather.windSpeed * 0.75 + targetWind * 0.25;
     }
   }
@@ -989,9 +1183,17 @@ export class CoreSim {
           this.completeMission(m);
         }
       } else if (m.id === 'm4-international-trade') {
-        m.progressText = `${this.internationalTradesCount} / 1 operació`;
-        if (this.currentLevel >= 4 && this.internationalTradesCount >= 1) {
-          this.completeMission(m);
+        if (!this.customRules.enableInternationalMarket) {
+          const connected = this.isFranceInterconnConnected();
+          m.progressText = connected ? "Enllaç transfronterer verificat! ✅" : "Connecta Santa Llogaia (mercat desactivat)";
+          if (this.currentLevel >= 4 && connected) {
+            this.completeMission(m);
+          }
+        } else {
+          m.progressText = `${this.internationalTradesCount} / 1 operació`;
+          if (this.currentLevel >= 4 && this.internationalTradesCount >= 1) {
+            this.completeMission(m);
+          }
         }
       } else if (m.id === 'm4-100-renewables') {
         const bd = this.telemetry.generationBreakdown;
@@ -1074,16 +1276,19 @@ export class CoreSim {
     m.completed = true;
     m.progressText = "Assolit! ✅";
     this.telemetry.budgetEuros = Math.round(this.telemetry.budgetEuros + m.rewardEuros);
+    this.recordAction(`🏆 Objectiu N${m.level}: ${m.title}`);
     this.notify(`🏆 Missió completada: "${m.title}"! Recompensa: +${m.rewardEuros} k€`, false);
   }
 
   private updateDynamicEvents(dt: number) {
+    const freqMult = Math.max(0.25, this.customRules.eventFrequencyMultiplier || 1.0);
+
     if (this.telemetry.activeEvent) {
       this.telemetry.activeEvent.remainingSec -= dt;
       if (this.telemetry.activeEvent.remainingSec <= 0) {
         this.notify(`🌤️ Normalitat restablerta: ha finalitzat "${this.telemetry.activeEvent.title}".`, false);
         this.telemetry.activeEvent = null;
-        this.eventCooldownTimer = 28 + Math.random() * 15;
+        this.eventCooldownTimer = (28 + this.eventsRng() * 15) / freqMult;
       }
       return;
     }
@@ -1091,82 +1296,83 @@ export class CoreSim {
     // Start dynamic events from Day 2 onwards
     if (this.telemetry.dayCount < 2) return;
 
-    this.eventCooldownTimer -= dt;
-    if (this.eventCooldownTimer <= 0) {
-      const hour = this.telemetry.dayTimeHours;
-      const candidates: ActiveGridEvent[] = [];
+    if (this.customRules.enableClimateEvents) {
+      this.eventCooldownTimer -= dt;
+      if (this.eventCooldownTimer <= 0) {
+        const hour = this.telemetry.dayTimeHours;
+        const candidates: ActiveGridEvent[] = [];
 
-      if (hour >= 11 && hour <= 18) {
-        candidates.push({
-          type: 'HEAT_WAVE',
-          title: 'Onada de Calor Extrema (+55% A/C)',
-          description: "Es dispara l'aire condicionat a les ciutats! La demanda residencial puja un +55%, però la radiació solar augmenta un +15%.",
-          icon: '🌡️',
-          remainingSec: 18,
-          totalSec: 18,
-        });
-      }
-
-      if (this.currentLevel >= 2) {
-        candidates.push({
-          type: 'PEAK_INDUSTRY',
-          title: 'Punta de Producció Industrial (+45%)',
-          description: "Els polígons industrials (Petroquímic, Zona Franca, SEAT) operen al màxim rendiment (+45% MW).",
-          icon: '🏭',
-          remainingSec: 16,
-          totalSec: 16,
-        });
-      }
-
-      if (this.currentLevel >= 3) {
-        candidates.push({
-          type: 'WIND_CALM',
-          title: 'Calma Eòlica Anticiclònica',
-          description: "El vent cau per sota dels 8 km/h a la Terra Alta i l'Empordà. Utilitza bateries, nuclear o hidroelèctrica!",
-          icon: '🍃',
-          remainingSec: 17,
-          totalSec: 17,
-        });
-        candidates.push({
-          type: 'TRAMUNTANA_STORM',
-          title: 'Temporal de Tramuntana i Aparat Elèctric',
-          description: "Ratxes de >90 km/h! Es redueix la llum solar per núvols densos i una línia no reforçada pot patir un tall temporal.",
-          icon: '⛈️',
-          remainingSec: 15,
-          totalSec: 15,
-        });
-      }
-
-      if (candidates.length > 0) {
-        const chosen = candidates[Math.floor(Math.random() * candidates.length)];
-        this.telemetry.activeEvent = chosen;
-        // L'esdeveniment ja es mostra directament a la targeta superior dedicatada amb barra de temps
-
-        // If Tramuntana storm, potentially trip one non-reinforced line if multiple lines exist
-        if (chosen.type === 'TRAMUNTANA_STORM' && this.lines.length >= 5) {
-          const vulnerableLines = this.lines.filter(l => !l.isReinforced && !l.isTripped);
-          if (vulnerableLines.length > 0) {
-            const victim = vulnerableLines[Math.floor(Math.random() * vulnerableLines.length)];
-            victim.isTripped = true;
-            victim.tripTimer = CONFIG.CIRCUIT_BREAKER_TRIP_TIME_SEC;
-            this.spawnOverloadSparks(victim);
-          }
+        if (hour >= 11 && hour <= 18) {
+          candidates.push({
+            type: 'HEAT_WAVE',
+            title: 'Onada de Calor Extrema (+55% A/C)',
+            description: "Es dispara l'aire condicionat a les ciutats! La demanda residencial puja un +55%, però la radiació solar augmenta un +15%.",
+            icon: '🌡️',
+            remainingSec: 18,
+            totalSec: 18,
+          });
         }
-      } else {
-        this.eventCooldownTimer = 15;
+
+        if (this.currentLevel >= 2) {
+          candidates.push({
+            type: 'PEAK_INDUSTRY',
+            title: 'Punta de Producció Industrial (+45%)',
+            description: "Els polígons industrials (Petroquímic, Zona Franca, SEAT) operen al màxim rendiment (+45% MW).",
+            icon: '🏭',
+            remainingSec: 16,
+            totalSec: 16,
+          });
+        }
+
+        if (this.currentLevel >= 3) {
+          candidates.push({
+            type: 'WIND_CALM',
+            title: 'Calma Eòlica Anticiclònica',
+            description: "El vent cau per sota dels 8 km/h a la Terra Alta i l'Empordà. Utilitza bateries, nuclear o hidroelèctrica!",
+            icon: '🍃',
+            remainingSec: 17,
+            totalSec: 17,
+          });
+          candidates.push({
+            type: 'TRAMUNTANA_STORM',
+            title: 'Temporal de Tramuntana i Aparat Elèctric',
+            description: "Ratxes de >90 km/h! Es redueix la llum solar per núvols densos i una línia no reforçada pot patir un tall temporal.",
+            icon: '⛈️',
+            remainingSec: 15,
+            totalSec: 15,
+          });
+        }
+
+        if (candidates.length > 0) {
+          const chosen = candidates[Math.floor(this.eventsRng() * candidates.length)];
+          this.telemetry.activeEvent = chosen;
+
+          // If Tramuntana storm, potentially trip one non-reinforced line if multiple lines exist
+          if (chosen.type === 'TRAMUNTANA_STORM' && this.lines.length >= 5) {
+            const vulnerableLines = this.lines.filter(l => !l.isReinforced && !l.isTripped);
+            if (vulnerableLines.length > 0) {
+              const victim = vulnerableLines[Math.floor(this.eventsRng() * vulnerableLines.length)];
+              victim.isTripped = true;
+              victim.tripTimer = CONFIG.CIRCUIT_BREAKER_TRIP_TIME_SEC;
+              this.spawnOverloadSparks(victim);
+            }
+          }
+        } else {
+          this.eventCooldownTimer = 15 / freqMult;
+        }
       }
     }
 
     // Occasional Scheduled Maintenance / Refueling Outages on Connected Active Nuclear Units (every ~60s in Level >= 2)
-    if (this.currentLevel >= 2 && !this.telemetry.activeEvent) {
+    if (this.customRules.enableNuclearOutages && this.currentLevel >= 2 && !this.telemetry.activeEvent) {
       this.maintenanceCooldownTimer -= dt;
       if (this.maintenanceCooldownTimer <= 0) {
-        this.maintenanceCooldownTimer = 60 + Math.random() * 25;
+        this.maintenanceCooldownTimer = (60 + this.eventsRng() * 25) / freqMult;
         const nuclearNodes = this.nodes.filter(
           n => n.generatorType === 'NUCLEAR' && !n.isMaintenanceOutage && this.isNodeConnected(n.id) && (n.currentPower || 0) > 100
         );
         if (nuclearNodes.length > 0) {
-          const victim = nuclearNodes[Math.floor(Math.random() * nuclearNodes.length)];
+          const victim = nuclearNodes[Math.floor(this.eventsRng() * nuclearNodes.length)];
           victim.isMaintenanceOutage = true;
           victim.maintenanceTimer = 22; // 22s scheduled maintenance outage
           this.notify(`🔧 ATURADA PROGRAMADA: ${victim.name} inicia recàrrega de combustible (22s a 0 MW). Despatxa cicle combinat o hidroelèctrica!`, true);
@@ -1229,13 +1435,13 @@ export class CoreSim {
         if (node.hasSolarTrackers && solarEff > 0.05) {
           solarEff = Math.min(1.0, solarEff * 1.25);
         }
-        return Math.round(node.nominalPower * solarEff * throttle);
+        return Math.round(node.nominalPower * solarEff * this.customRules.solarOutputMultiplier * throttle);
       }
       case 'WIND': {
         const cutIn = node.hasLowWindBlades ? 7 : 12;
         const windFactor = Math.min(1.0, Math.max(0, (this.weather.windSpeed - cutIn) / 50));
         const boost = node.hasLowWindBlades ? 1.20 : 1.0;
-        return Math.round(node.nominalPower * Math.min(1.0, windFactor * boost) * throttle);
+        return Math.round(node.nominalPower * Math.min(1.25, windFactor * boost * this.customRules.windOutputMultiplier) * throttle);
       }
       case 'HYDRO_PUMP': {
         const hMode = node.hydroMode || 'AUTO';
@@ -1643,7 +1849,7 @@ export class CoreSim {
         demandMultiplier = 0.85;
       }
 
-      const calculatedDemand = Math.round(node.nominalPower * demandMultiplier);
+      const calculatedDemand = Math.round(node.nominalPower * demandMultiplier * this.customRules.demandMultiplier);
       const isConnected = this.isNodeConnected(node.id);
       node.currentPower = calculatedDemand;
       // Només els consumidors connectats a la xarxa elèctrica sumen càrrega real als 50 Hz síncrons
@@ -1997,6 +2203,8 @@ export class CoreSim {
       if (packetsOnLine > line.maxCapacity && !line.isTripped) {
         line.isTripped = true;
         line.tripTimer = CONFIG.CIRCUIT_BREAKER_TRIP_TIME_SEC;
+        this.incidentsCount++;
+        this.recordAction(`⚠️ Sobrecàrrega tèrmica a línia ${line.voltage}`);
         this.spawnOverloadSparks(line);
       }
     }
@@ -2023,8 +2231,8 @@ export class CoreSim {
       const lossRate = packet.voltage === 'DISTRIBUTION'
         ? CONFIG.JOULE_LOSS_PROB_PER_100PX_DIST
         : CONFIG.JOULE_LOSS_PROB_PER_100PX_MAT;
-      const jouleLossProb = (segmentLength / 100) * lossRate * dt;
-      if (Math.random() < jouleLossProb) {
+      const jouleLossProb = (segmentLength / 100) * lossRate * this.customRules.jouleLossMultiplier * dt;
+      if (this.jouleRng() < jouleLossProb) {
         this.spawnJouleSparks(fromNode.pos, toNode.pos, packet.t);
         continue;
       }
@@ -2079,7 +2287,7 @@ export class CoreSim {
         node.demandSlots--;
         this.telemetry.scoreMWhDelivered += CONFIG.PACKET_SIZE_MWH;
         // Tarifa punta per cobrir buits de demanda
-        const peakRev = Math.round((this.currentLevel === 1 ? 0.80 : 0.55) * priceFactor * 10) / 10;
+        const peakRev = Math.round((this.currentLevel === 1 ? 0.80 : 0.55) * priceFactor * this.customRules.tariffRevenueMultiplier * 10) / 10;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros + peakRev) * 10) / 10;
         this.frameCashflowEuros += peakRev;
         this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'ABSORB');
@@ -2093,7 +2301,7 @@ export class CoreSim {
 
       // Retribució base de contracte per mantenir el subministrament constant a la ciutat
       this.telemetry.scoreMWhDelivered += CONFIG.PACKET_SIZE_MWH;
-      const baseRev = Math.round((this.currentLevel === 1 ? 0.35 : 0.15) * priceFactor * 10) / 10;
+      const baseRev = Math.round((this.currentLevel === 1 ? 0.35 : 0.15) * priceFactor * this.customRules.tariffRevenueMultiplier * 10) / 10;
       this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros + baseRev) * 10) / 10;
       this.frameCashflowEuros += baseRev;
       this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'ABSORB');
@@ -2225,7 +2433,7 @@ export class CoreSim {
               node.demandSlots = Math.max(0, node.demandSlots - 1);
               this.telemetry.scoreMWhDelivered += CONFIG.PACKET_SIZE_MWH;
               const priceFactor = this.telemetry.marketPriceEurMWh / 65;
-              const peakRev = Math.round((this.currentLevel === 1 ? 0.80 : 0.55) * priceFactor * 10) / 10;
+              const peakRev = Math.round((this.currentLevel === 1 ? 0.80 : 0.55) * priceFactor * this.customRules.tariffRevenueMultiplier * 10) / 10;
               this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros + peakRev) * 10) / 10;
               this.frameCashflowEuros += peakRev;
               this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'ABSORB');
@@ -2350,6 +2558,8 @@ export class CoreSim {
 
         if (this.telemetry.difficulty === 'AULA') {
           // In Aula Mode, don't brutally trigger Game Over! Apply an emergency load shed fine and recover
+          this.incidentsCount++;
+          this.recordAction(`⚠️ Tall temporal per dèficit a ${node.name} (-40 k€)`);
           this.telemetry.budgetEuros = Math.max(0, Math.round((this.telemetry.budgetEuros - 40) * 10) / 10);
           node.demandSlots = Math.floor(node.maxDemandSlots / 2);
           node.overloadTimer = node.maxOverloadTime * 0.75;
@@ -2402,6 +2612,8 @@ export class CoreSim {
           }
           this.recomputeGenerationBreakdown();
           this.telemetry.overFreqTimer = 25.0;
+          this.incidentsCount++;
+          this.recordAction('⚠️ Actuació de relés per sobrefreqüència (>50.45 Hz)');
           this.notify("⚠️ Relés de protecció activats: S'ha reduït automàticament la potència de les centrals actives per evitar el col·lapse per sobrefreqüència (>50.45 Hz)!", true);
         } else {
           this.triggerGameOver('OVERFREQUENCY', undefined, 'overfrequencyExplanation');
@@ -2414,6 +2626,9 @@ export class CoreSim {
   }
 
   private triggerGameOver(reason: GameOverReason, culpritNodeId?: string, explanationKey: string = '') {
+    this.incidentsCount++;
+    const culpritName = culpritNodeId ? this.nodes.find(n => n.id === culpritNodeId)?.name : '';
+    this.recordAction(`💥 Col·lapse de xarxa (${reason}${culpritName ? ` a ${culpritName}` : ''})`);
     this.gameOver = {
       isOver: true,
       reason,
@@ -2542,7 +2757,7 @@ export class CoreSim {
     const riverCost = riverCrossings * 4;
 
     // A) Validació de pressupost econòmic d'instal·lació (inclou torres especials si creua grans rius)
-    const layingCost = Math.round((lengthKm * (voltage === 'MAT' ? 0.35 : 0.20) + riverCost) * 10) / 10;
+    const layingCost = Math.round(((lengthKm * (voltage === 'MAT' ? 0.35 : 0.20) + riverCost) * this.customRules.upgradeCostMultiplier) * 10) / 10;
     if (this.telemetry.budgetEuros < layingCost) {
       const msg = `⚠️ Pressupost insuficient! Estendre aquesta línia costa ${layingCost} k€ d'obra civil${riverCrossings > 0 ? ` (inclou ${riverCrossings} pas de riu)` : ''} i en tens ${Math.round(this.telemetry.budgetEuros)} k€.`;
       this.notify(msg, true);
@@ -2590,6 +2805,7 @@ export class CoreSim {
     else this.inventory.distKmUsed += lengthKm;
 
     const riverNote = riverCrossings > 0 ? ` • 🌊 ${riverCrossings} pas de riu` : '';
+    this.recordAction(`⚡ Línia ${voltage === 'MAT' ? 'MAT 400kV' : '25kV'}: ${n1.name} ↔ ${n2.name} (${lengthKm} km)`);
     if (voltage === 'DISTRIBUTION') {
       this.notify(`✅ Línia de Distribució (25 kV) estesa (${lengthKm} km${riverNote} • cost: ${layingCost} k€).`, false);
     } else {
@@ -2613,7 +2829,7 @@ export class CoreSim {
     else this.inventory.distKmUsed = Math.max(0, this.inventory.distKmUsed - line.lengthKm);
 
     const riverCost = (line.riverCrossings || 0) * 4;
-    const layingCost = Math.round((line.lengthKm * (line.voltage === 'MAT' ? 0.35 : 0.20) + riverCost) * 10) / 10;
+    const layingCost = Math.round(((line.lengthKm * (line.voltage === 'MAT' ? 0.35 : 0.20) + riverCost) * this.customRules.upgradeCostMultiplier) * 10) / 10;
     const refund = Math.round(layingCost * 0.70 * 10) / 10;
     this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros + refund) * 10) / 10;
 
@@ -2630,7 +2846,7 @@ export class CoreSim {
       return false;
     }
 
-    const cost = Math.max(20, Math.round(line.lengthKm * (line.voltage === 'MAT' ? 0.25 : 0.15)));
+    const cost = Math.max(10, Math.round(line.lengthKm * (line.voltage === 'MAT' ? 0.25 : 0.15) * this.customRules.upgradeCostMultiplier));
     if (this.telemetry.budgetEuros < cost) {
       this.notify(`⚠️ Pressupost insuficient! Reforçar aquesta línia en Doble Circuit costa ${cost} k€ (en tens ${Math.round(this.telemetry.budgetEuros)} k€).`, true);
       return false;
@@ -2647,6 +2863,7 @@ export class CoreSim {
       this.spawnParticle((n1.pos.x + n2.pos.x) / 2, (n1.pos.y + n2.pos.y) / 2, '#38BDF8', 'CONVERTER');
     }
 
+    this.recordAction(`💪 Doble Circuit x2 (${line.voltage} · ${line.lengthKm} km)`);
     this.notify(`💪 Línia reforçada en Doble Circuit (x2): Capacitat ampliada a ${line.maxCapacity} paquets i blindada contra temporals! (-${cost} k€)`, false);
     return true;
   }
@@ -2669,6 +2886,7 @@ export class CoreSim {
     }
 
     const availableFromInventory = this.inventory.batteriesTotal - this.inventory.batteriesUsed;
+    const batteryBuyCost = Math.max(30, Math.round(120 * this.customRules.upgradeCostMultiplier));
     if (availableFromInventory > 0) {
       node.batteryCount = currentCount + 1;
       node.hasBattery = true;
@@ -2677,14 +2895,15 @@ export class CoreSim {
       }
       this.inventory.batteriesUsed++;
       this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'CONVERTER');
+      this.recordAction(`🔋 Bateria BESS instal·lada a ${node.name}`);
       this.notify(`🔋 Mòdul BESS instal·lat a ${node.name} des de l'inventari (de franc)! En resten ${this.inventory.batteriesTotal - this.inventory.batteriesUsed} disp.`, false);
       return true;
     } else {
-      if (this.telemetry.budgetEuros < 120) {
-        this.notify(`⚠️ No et queden bateries BESS a l'inventari i comprar-ne una costa 120 k€ (en tens ${Math.round(this.telemetry.budgetEuros)} k€).`, true);
+      if (this.telemetry.budgetEuros < batteryBuyCost) {
+        this.notify(`⚠️ No et queden bateries BESS a l'inventari i comprar-ne una costa ${batteryBuyCost} k€ (en tens ${Math.round(this.telemetry.budgetEuros)} k€).`, true);
         return false;
       }
-      this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - 120) * 10) / 10;
+      this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - batteryBuyCost) * 10) / 10;
       this.inventory.batteriesTotal++;
       this.inventory.batteriesUsed++;
       node.batteryCount = currentCount + 1;
@@ -2693,7 +2912,8 @@ export class CoreSim {
         node.batteryStorage = 50;
       }
       this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'CONVERTER');
-      this.notify(`🔋 +1 Bateria BESS comprada i instal·lada a ${node.name} (120 k€).`, false);
+      this.recordAction(`🔋 Bateria BESS comprada i instal·lada a ${node.name}`);
+      this.notify(`🔋 +1 Bateria BESS comprada i instal·lada a ${node.name} (${batteryBuyCost} k€).`, false);
       return true;
     }
   }
@@ -2745,10 +2965,12 @@ export class CoreSim {
       PORT_ELECTRIFICATION: 95,
     };
 
-    const cost = costs[upgradeType];
-    if (this.telemetry.budgetEuros < cost) {
-      this.notify(`⚠️ Pressupost insuficient! Aquesta millora costa ${cost} k€ (en tens ${Math.round(this.telemetry.budgetEuros)} k€).`, true);
-      return false;
+    const cost = Math.max(15, Math.round(costs[upgradeType] * this.customRules.upgradeCostMultiplier));
+    if (upgradeType !== 'AUTO_FREQUENCY_AGC' || !node.hasAutoFrequencyRegulation) {
+      if (this.telemetry.budgetEuros < cost) {
+        this.notify(`⚠️ Pressupost insuficient! Aquesta millora costa ${cost} k€ (en tens ${Math.round(this.telemetry.budgetEuros)} k€).`, true);
+        return false;
+      }
     }
 
     switch (upgradeType) {
@@ -2760,6 +2982,7 @@ export class CoreSim {
         node.hasRooftopSolar = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#F59E0B', 'CONVERTER');
+        this.recordAction(`☀️ Autoconsum solar a ${node.name}`);
         this.notify(`☀️ Autoconsum Solar instal·lat a ${node.name}! Redueix un -35% la demanda d'energia de la xarxa en hores de sol.`, false);
         return true;
 
@@ -2771,6 +2994,7 @@ export class CoreSim {
         node.hasThermalInsulation = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#14B8A6', 'CONVERTER');
+        this.recordAction(`🏢 Aïllament Passivhaus a ${node.name}`);
         this.notify(`🏢 Aïllament Passivhaus instal·lat a ${node.name}! Redueix un -20% continu el consum de climatització.`, false);
         return true;
 
@@ -2782,6 +3006,7 @@ export class CoreSim {
         node.hasEcoFilters = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'ABSORB');
+        this.recordAction(`🌱 Filtres verds a ${node.name}`);
         this.notify(`🌱 Filtres Verds & Captura CO₂ instal·lats a ${node.name}! Emissions industrials reduïdes un -70%.`, false);
         return true;
 
@@ -2791,10 +3016,11 @@ export class CoreSim {
           return false;
         }
         node.hasHospitalMicrogrid = true;
-        node.maxOverloadTime = 45;
-        node.overloadTimer = 45;
+        node.maxOverloadTime = Math.round(45 * this.customRules.overloadGraceMultiplier);
+        node.overloadTimer = node.maxOverloadTime;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#F43F5E', 'CONVERTER');
+        this.recordAction(`🏥 Microxarxa SAI instal·lada a ${node.name}`);
         this.notify(`🏥 Microxarxa SAI d'emergència instal·lada a ${node.name}! +45s de marge davant talls.`, false);
         return true;
 
@@ -2806,6 +3032,7 @@ export class CoreSim {
         node.hasSmartMetering = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#3B82F6', 'CONVERTER');
+        this.recordAction(`📱 Comptadors intel·ligents a ${node.name}`);
         this.notify(`📱 Comptadors intel·ligents desplegats a ${node.name}! -30% consum en hores punta del vespre.`, false);
         return true;
 
@@ -2815,13 +3042,10 @@ export class CoreSim {
           this.notify(`⏸️ Sistema AGC desactivat a ${node.name}. Retorn a regulació manual.`, false);
           return true;
         }
-        if (this.telemetry.budgetEuros < 50) {
-          this.notify(`❌ Pressupost insuficient! El sistema AGC costa 50 k€ (en tens ${Math.round(this.telemetry.budgetEuros)} k€).`, true);
-          return false;
-        }
         node.hasAutoFrequencyRegulation = true;
-        this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - 50) * 10) / 10;
+        this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#06B6D4', 'CONVERTER');
+        this.recordAction(`🤖 Regulador AGC activat a ${node.name}`);
         this.notify(`🤖 Regulador AGC instal·lat i actiu a ${node.name}! Auto-regularà la potència contínuament per clavar la xarxa als 50,00 Hz.`, false);
         return true;
 
@@ -2833,6 +3057,7 @@ export class CoreSim {
         node.hasSolarTrackers = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#F59E0B', 'CONVERTER');
+        this.recordAction(`☀️ Seguidors solars a ${node.name}`);
         this.notify(`☀️ Seguidors solars a 1 eix instal·lats a ${node.name}! +25% de producció matí i tarda.`, false);
         return true;
 
@@ -2844,6 +3069,7 @@ export class CoreSim {
         node.hasLowWindBlades = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#0284C7', 'CONVERTER');
+        this.recordAction(`💨 Pales baixa velocitat a ${node.name}`);
         this.notify(`💨 Pales eòliques de baixa velocitat instal·lades a ${node.name}! Genera des de 7 km/h (+20%).`, false);
         return true;
 
@@ -2855,6 +3081,7 @@ export class CoreSim {
         node.hasHydroPeltonUpgrade = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#06B6D4', 'CONVERTER');
+        this.recordAction(`🌊 Grup Pelton/Reversible a ${node.name}`);
         this.notify(`🌊 Turbines Pelton instal·lades a ${node.name}! +20% capacitat de turbinació ràpida.`, false);
         return true;
 
@@ -2866,6 +3093,7 @@ export class CoreSim {
         node.hasGasHydrogenMix = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'ABSORB');
+        this.recordAction(`🧪 Hibridació H₂ 20% a ${node.name}`);
         this.notify(`🧪 Hibridació amb Hidrogen Verd instal·lada a ${node.name}! Emissions de CO₂ retallades un -40%.`, false);
         return true;
 
@@ -2877,6 +3105,7 @@ export class CoreSim {
         node.hasNuclearUprate = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#A855F7', 'CONVERTER');
+        this.recordAction(`⚛️ Uprate tèrmic nuclear a ${node.name}`);
         this.notify(`⚛️ Actualització tèrmica de nucli finalitzada a ${node.name}! +10% potència base neta.`, false);
         return true;
 
@@ -2888,6 +3117,7 @@ export class CoreSim {
         node.hasBiomassGasifier = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#22C55E', 'CONVERTER');
+        this.recordAction(`🪵 Gasificador biomassa a ${node.name}`);
         this.notify(`🪵 Gasificador d'alta eficiència i cogeneració instal·lat a ${node.name}! +20% potència de base renovable.`, false);
         return true;
 
@@ -2899,6 +3129,7 @@ export class CoreSim {
         node.hasV2G = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#6366F1', 'CONVERTER');
+        this.recordAction(`🚗 Sistema V2G a ${node.name}`);
         this.notify(`🚗 Sistema Vehicle-to-Grid (V2G) instal·lat a ${node.name}! -25% pic crític del vespre.`, false);
         return true;
 
@@ -2910,6 +3141,7 @@ export class CoreSim {
         node.hasSmartLED = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#F59E0B', 'CONVERTER');
+        this.recordAction(`💡 Enllumenat Smart LED a ${node.name}`);
         this.notify(`💡 Enllumenat públic intel·ligent LED instal·lat a ${node.name}! -20% consum nocturn.`, false);
         return true;
 
@@ -2921,6 +3153,7 @@ export class CoreSim {
         node.hasHeatRecovery = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#14B8A6', 'ABSORB');
+        this.recordAction(`🔄 Cogeneració tèrmica a ${node.name}`);
         this.notify(`🔄 Recuperació de calor i cogeneració instal·lada a ${node.name}! -25% demanda elèctrica i -30% emissions.`, false);
         return true;
 
@@ -2933,6 +3166,7 @@ export class CoreSim {
         node.hasGasHydrogenMix = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#10B981', 'CONVERTER');
+        this.recordAction(`💚 Reconversió 100% H₂ Verd a ${node.name}`);
         this.notify(`💚 Reconversió 100% Hidrogen Verd completada a ${node.name}! Ara genera amb 0 g CO₂/kWh i 0 multes ETS!`, false);
         return true;
 
@@ -2944,6 +3178,7 @@ export class CoreSim {
         node.hasPortElectrification = true;
         this.telemetry.budgetEuros = Math.round((this.telemetry.budgetEuros - cost) * 10) / 10;
         this.spawnParticle(node.pos.x, node.pos.y, '#06B6D4', 'CONVERTER');
+        this.recordAction(`🚢 Cold Ironing portuari a ${node.name}`);
         this.notify(`🚢 Electrificació de Molls (Cold Ironing) i Ferrocarril activa a ${node.name}! -30% consum i 0 emissions directes.`, false);
         return true;
     }
@@ -3004,6 +3239,10 @@ export class CoreSim {
   }
 
   interconnExportToFrance() {
+    if (!this.customRules.enableInternationalMarket) {
+      this.notify("🔒 El docent ha desactivat el comerç internacional amb França en aquesta sessió d'aula.", true);
+      return;
+    }
     if (!this.isFranceInterconnConnected()) {
       this.notify("🔒 Mercat bloquejat! Cal connectar la Subestació de Santa Llogaia / Figueres amb MAT 400 kV per activar la interconnexió amb França.", true);
       return;
@@ -3015,10 +3254,15 @@ export class CoreSim {
     }
     this.internationalTradesCount++;
     this.telemetry.interconnFlowMW = -300; // Exporting 300 MW out of Catalonia continuously until toggled off
+    this.recordAction('🇫🇷 Exportació MAT a França activada (-300 MW)');
     this.notify(`🇫🇷 Exportació MAT contínua a França ACTIVADA (-300 MW d'excedent evacuats cap a Baixas; ingressant divises segons preu spot). Torna a clicar per aturar.`, false);
   }
 
   interconnImportFromFrance() {
+    if (!this.customRules.enableInternationalMarket) {
+      this.notify("🔒 El docent ha desactivat el comerç internacional amb França en aquesta sessió d'aula.", true);
+      return;
+    }
     if (!this.isFranceInterconnConnected()) {
       this.notify("🔒 Mercat bloquejat! Cal connectar la Subestació de Santa Llogaia / Figueres amb MAT 400 kV per activar la interconnexió amb França.", true);
       return;
@@ -3034,6 +3278,7 @@ export class CoreSim {
     }
     this.internationalTradesCount++;
     this.telemetry.interconnFlowMW = 300; // Importing 300 MW into Catalonia continuously until toggled off
+    this.recordAction('🇫🇷 Importació MAT des de França activada (+300 MW)');
     this.notify(`🇫🇷 Importació MAT contínua des de França ACTIVADA (+300 MW injectats des de Baixas). Torna a clicar per aturar.`, false);
   }
 
@@ -3061,7 +3306,7 @@ export class CoreSim {
       INTERCONN_IMPORT: 0,
     };
 
-    const cost = costs[item];
+    const cost = Math.max(15, Math.round(costs[item] * this.customRules.upgradeCostMultiplier));
     if (this.telemetry.budgetEuros < cost) {
       this.notify(`⚠️ Pressupost insuficient! Necessites ${cost} k€ (tens ${Math.round(this.telemetry.budgetEuros)} k€).`, true);
       return false;
@@ -3204,5 +3449,145 @@ export class CoreSim {
 
     this.isWeeklyUpgradePending = false;
     this.isPaused = false;
+  }
+
+  getStudentProgressSnapshot(studentId: string, playerName: string): StudentProgressUpdate {
+    const startLvl = Math.max(1, Math.min(5, this.customRules.startLevel || 1));
+    const targetLvl = Math.max(startLvl, Math.min(5, this.customRules.targetLevel || 5));
+
+    const targetMissions = this.allMissions.filter(m => m.level >= startLvl && m.level <= targetLvl);
+    const totalMissionsCompleted = targetMissions.filter(m => m.completed).length;
+    const totalTargetMissions = targetMissions.length;
+
+    const currentLevelMissions = this.allMissions.filter(m => m.level === this.currentLevel);
+    const currentLevelMissionsCompleted = currentLevelMissions.filter(m => m.completed).length;
+    const currentLevelMissionsTotal = currentLevelMissions.length;
+
+    const missionsByLevel: Record<number, { completed: number; total: number }> = {};
+    let levelsCompleted = 0;
+    for (let lv = 1; lv <= 5; lv++) {
+      const lvMissions = this.allMissions.filter(m => m.level === lv);
+      const comp = lvMissions.filter(m => m.completed).length;
+      missionsByLevel[lv] = { completed: comp, total: lvMissions.length };
+      if (lv >= startLvl && lv <= targetLvl && lvMissions.length > 0 && comp === lvMissions.length) {
+        if (this.currentLevel > lv || (this.gameOver.isOver && this.gameOver.isVictory)) {
+          levelsCompleted++;
+        }
+      }
+    }
+
+    const missionsDetail: StudentMissionSnapshot[] = targetMissions.map(m => ({
+      id: m.id,
+      level: m.level,
+      title: m.title,
+      completed: m.completed,
+      progressText: m.progressText,
+    }));
+
+    let upgradesInstalledCount = 0;
+    for (const n of this.nodes) {
+      const flags = [
+        n.hasRooftopSolar,
+        n.hasThermalInsulation,
+        n.hasEcoFilters,
+        n.hasHospitalMicrogrid,
+        n.hasSmartMetering,
+        n.hasAutoFrequencyRegulation,
+        n.hasSolarTrackers,
+        n.hasLowWindBlades,
+        n.hasHydroPeltonUpgrade,
+        n.hasGasHydrogenMix,
+        n.hasNuclearUprate,
+        n.hasBiomassGasifier,
+        n.hasV2G,
+        n.hasSmartLED,
+        n.hasHeatRecovery,
+        n.hasGreenHydrogen100,
+        n.hasPortElectrification,
+      ];
+      upgradesInstalledCount += flags.filter(Boolean).length;
+    }
+
+    let gameStatus: StudentGameStatus = 'PLAYING';
+    if (this.gameOver.isOver) {
+      gameStatus = this.gameOver.isVictory ? 'WON' : 'LOST';
+    } else if (this.isPaused) {
+      gameStatus = 'PAUSED';
+    }
+
+    const co2Pct = Math.min(100, Math.round((this.telemetry.co2EmissionsAccumulated / Math.max(1, this.telemetry.co2MaxLimit)) * 100));
+    const lowCarbonPct = this.telemetry.lowCarbonPercentage ?? this.telemetry.renewablePercentage;
+
+    // Pedagogical grade (0.0 - 10.0):
+    // - 6.5 pts: Objectives achieved across the session's target levels
+    // - 1.5 pts: Grid stability (50 Hz & absence of blackouts/trips)
+    // - 1.2 pts: Decarbonization & low CO2 saturation
+    // - 0.8 pts: Infrastructure & economic management
+    let currentScore = 0;
+    const hasStartedActivity = this.lines.length > 0 || this.telemetry.scoreMWhDelivered > 0 || totalMissionsCompleted > 0;
+    if (hasStartedActivity) {
+      const missionPts = (totalMissionsCompleted / Math.max(1, totalTargetMissions)) * 6.5;
+      const activityFactor = Math.min(1, (this.lines.length * 0.2) + (totalMissionsCompleted > 0 ? 0.6 : 0) + (this.telemetry.scoreMWhDelivered > 100 ? 0.4 : 0));
+
+      const rawStability = Math.max(
+        0,
+        1.5 - this.incidentsCount * 0.25 - (gameStatus === 'LOST' ? 1.1 : 0)
+      );
+      const stabilityPts = rawStability * activityFactor;
+
+      const cleanFactor = this.telemetry.totalGenerationMW > 0 ? (lowCarbonPct / 100) : 0.5;
+      const co2SafetyFactor = 1 - (co2Pct / 100);
+      const sustainabilityPts = (cleanFactor * 0.65 + co2SafetyFactor * 0.55) * activityFactor;
+
+      const curtailmentRatio = this.telemetry.scoreMWhDelivered > 0
+        ? this.telemetry.curtailedEnergyMWh / (this.telemetry.scoreMWhDelivered + this.telemetry.curtailedEnergyMWh)
+        : 0;
+      const budgetFactor = Math.min(1, this.telemetry.budgetEuros / 100);
+      const efficiencyPts = ((1 - Math.min(1, curtailmentRatio * 2)) * 0.45 + budgetFactor * 0.35) * activityFactor;
+
+      currentScore = missionPts + stabilityPts + sustainabilityPts + efficiencyPts;
+      if (gameStatus === 'WON') {
+        currentScore = Math.max(8.5, currentScore);
+      }
+      currentScore = Math.min(10, Math.max(0, Math.round(currentScore * 10) / 10));
+    }
+
+    return {
+      studentId,
+      playerName,
+      connected: true,
+      updatedAt: Date.now(),
+      gameStatus,
+      lossReason: this.gameOver.isOver && !this.gameOver.isVictory ? this.gameOver.reason : null,
+      currentLevel: this.currentLevel,
+      startLevel: startLvl,
+      targetLevel: targetLvl,
+      levelsCompleted,
+      currentLevelMissionsCompleted,
+      currentLevelMissionsTotal,
+      totalMissionsCompleted,
+      totalTargetMissions,
+      missionsByLevel,
+      missionsDetail,
+      dayCount: this.telemetry.dayCount,
+      dayTimeHours: Math.round(this.telemetry.dayTimeHours * 10) / 10,
+      gridFrequency: this.telemetry.gridFrequency,
+      totalGenerationMW: this.telemetry.totalGenerationMW,
+      totalDemandMW: this.telemetry.totalDemandMW,
+      renewablePercentage: this.telemetry.renewablePercentage,
+      lowCarbonPercentage: lowCarbonPct,
+      co2EmissionsTons: Math.round((this.telemetry.co2EmissionsAccumulated / 1000) * 10) / 10,
+      co2Pct,
+      budgetEuros: Math.round(this.telemetry.budgetEuros),
+      scoreMWhDelivered: this.telemetry.scoreMWhDelivered,
+      curtailedEnergyMWh: this.telemetry.curtailedEnergyMWh,
+      linesCount: this.lines.length,
+      batteriesInstalled: this.inventory.batteriesUsed,
+      upgradesInstalledCount,
+      incidentsCount: this.incidentsCount,
+      currentScore,
+      lastActionSummary: this.lastActionSummary,
+      actionsHistory: [...this.actionsHistory],
+    };
   }
 }
